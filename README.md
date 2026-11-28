@@ -1,3 +1,20 @@
+# Experimental regional A* + MAPPO branch
+
+The new `astar_residual` variant uses a 25 m coarse regional graph, fine A* corridor refinement and validated flat A* fallback. This is a two-resolution planner, not canonical portal-based HPA*. Pure Pursuit supplies a reference displacement and MAPPO learns a bounded residual plus discrete offloading. The actor receives 57 features per UAV (22 original, 14 path features, 21 peer features); the centralized critic receives 180 features. Peer relative motion features are masked outside 25 m; original communication distance features remain available. The original nearest-obstacle feature is masked beyond 25 m. This is not a complete sensor simulation.
+
+Run from the repository root:
+
+```bash
+python -m unittest discover -s tests -p test_astar_guided.py
+python train.py --model mappo --variant astar_residual --episodes 2 --device cpu --output_dir results/astar_smoke
+python train.py --model mappo --variant astar_residual --episodes 500 --device auto --output_dir results/astar_guided
+python evaluate_astar_guided.py results/astar_guided/checkpoints/best_mappo_astar_residual_agent.pt
+```
+
+The evaluation exports paired-seed trajectories, reference paths, regional routes and fallback flags for three configurations: fixed edge offload, learned offload only, and learned movement plus offload. Existing simulator and legacy benchmark scripts are not yet wired to the new checkpoint. No new performance claims are made; the following original README describes historical experiments, not this new variant. Runtime tests and retraining are required.
+
+---
+
 # Multi-UAV 3D Navigation & Mobile Edge Computing: Joint MAPPO & Hierarchical Hybrid Framework
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.14-blue.svg)](https://www.python.org/)
