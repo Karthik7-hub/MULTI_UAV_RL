@@ -1,12 +1,4 @@
-"""Navigation-Only Multi-UAV Path Planning & MARL Package.
-
-Exports:
-- MARL policies (CTDE MAPPO, DTDE IPPO, Off-policy MADDPG, CTCE CPPO)
-- Global 3D path planners & trackers (HierarchicalAStar, AStar3DPlanner, PurePursuit3DController)
-- Classical & Hybrid navigation baselines (HPABaseline, AStarBaseline, CoopAStarBaseline,
-  RRTStarBaseline, SAPFBaseline, HybridAStarMAPPONavigator)
-- Strict checkpoint compatibility exception (IncompatibleCheckpointError)
-"""
+"""Navigation-Only Multi-UAV Path Planning & MARL Package."""
 
 from models.apf import SAPFBaseline, SAPFNavigator
 from models.astar import (
@@ -30,12 +22,14 @@ from models.mappo import (
     RolloutBuffer,
     RunningMeanStd,
 )
+from models.orca import AStarORCABaseline, ORCANavigator
 from models.rrt_star import RRTStar3DPlanner, RRTStarBaseline
 
 __all__ = [
     "ActorNetwork",
     "AStar3DPlanner",
     "AStarBaseline",
+    "AStarORCABaseline",
     "CoopAStarBaseline",
     "CPPOActor",
     "CPPOAgent",
@@ -53,6 +47,7 @@ __all__ = [
     "MADDPGCritic",
     "MAPPOAgent",
     "NAV_SCHEMA_VERSION",
+    "ORCANavigator",
     "PurePursuit3DController",
     "ReplayBuffer",
     "RolloutBuffer",

@@ -1,90 +1,98 @@
-"""
-Test Suite: 3D A* Baseline Navigation Reference and Offloading Collapse Verification.
-Verifies:
-1. 3D A* geometric obstacle clearance and collision-free path guarantee.
-2. Waypoint line-of-sight shortcutting validity.
-3. Analysis of MEC offloading policies: identifies whether the 3 A* baselines
-   collapse to identical decisions due to edge server compute dominance.
-"""
+"""Tests for Canonical Portal-Based 3D HPA* & Flat 3D A* Global Path Planners."""
 
 import numpy as np
 import pytest
-from config import MasterConfig, ENV_PRESETS
-from models.astar import AStar3DPlanner
-from env.multi_uav_env import MultiUAVEnv
-from models.baselines import (
-    EnergyDeadlineAwareGreedyPolicy,
-    LowestLatencyPolicy,
-    EdgeOnlyPolicy,
-    LocalOnlyPolicy,
-    RandomFeasiblePolicy
-)
 
-def test_astar_3d_obstacle_clearance():
-    """Tests AStar3DPlanner on benchmark airspace with 4 towers."""
+from config import ENV_PRESETS
+from env.geometry import is_point_valid_3d, segment_intersects_any_obstacle_3d
+from models.astar import AStar3DPlanner, PurePursuit3DController
+from models.hpa import HierarchicalAStar
+
+
+BOUNDS = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0)
+
+
+def test_hpa_portal_regions_graph_and_continuous_validation():
     obstacles = ENV_PRESETS["benchmark"]
-    bounds = (0.0, 200.0, 0.0, 200.0, 10.0, 100.0)
-    planner = AStar3DPlanner(
+    planner = HierarchicalAStar(
         obstacles=obstacles,
-        bounds=bounds,
-        grid_res=4.0,
-        d_safe=8.0,
-        obstacle_margin=2.0
+        bounds=BOUNDS,
+        grid_res=5.0,
+        region_size=25.0,
+        d_safe=5.0,
+        obstacle_margin=2.0,
     )
+    assert len(planner.region_boxes) > 0
+    assert len(planner.all_portals) > 0
 
-    start = np.array([20.0, 20.0, 40.0], dtype=np.float32)
-    goal = np.array([180.0, 180.0, 50.0], dtype=np.float32)
+    start = np.array([30.0, 100.0, 45.0], dtype=np.float32)
+    goal = np.array([170.0, 100.0, 45.0], dtype=np.float32)
+    path, dt_ms, _ = planner.plan_path_with_details(start, goal)
 
-    path, t_ms = planner.plan_path_with_time(start, goal)
-    assert len(path) >= 2, "A* must find a path from start to goal"
+    assert path is not None and len(path) >= 2
+    assert dt_ms >= 0.0
+    assert planner.abstract_expansions > 0
+    assert planner.used_fallback is False
+    assert len(planner.region_route) >= 2
 
-    # Verify no waypoint or line segment penetrates any obstacle
-    for pt in path:
-        assert planner.is_point_valid(pt), f"Waypoint {pt} is inside obstacle or out of bounds!"
+    eff_margin = (5.0 / 2.0) + 2.0
+    assert is_point_valid_3d(path[0], obstacles, bounds=BOUNDS, margin=eff_margin)
+    assert is_point_valid_3d(path[-1], obstacles, bounds=BOUNDS, margin=eff_margin)
+    for a, b in zip(path, path[1:]):
+        assert not segment_intersects_any_obstacle_3d(a, b, obstacles, margin=eff_margin)
 
-    for i in range(len(path) - 1):
-        p1, p2 = path[i], path[i + 1]
-        intersects = planner.check_segment_obstacle_intersection(p1, p2)
-        assert not intersects, f"Path segment {p1} -> {p2} intersects an obstacle!"
 
-def test_offloading_policy_collapse_investigation():
-    """
-    Evaluates MEC offloading decisions across 100 tasks under realistic channel conditions.
-    Demonstrates whether EnergyDeadlineAwareGreedyPolicy and LowestLatencyPolicy
-    collapse to EdgeOnlyPolicy because of f_edge (10 GHz) vs f_local (1.5 GHz).
-    """
-    cfg = MasterConfig()
-    env = MultiUAVEnv(cfg)
-    env.reset(seed=42)
+def test_hpa_static_graph_cache_reuse():
+    obstacles = ENV_PRESETS["metropolis"]
+    p1 = HierarchicalAStar(obstacles=obstacles, bounds=BOUNDS, grid_res=5.0, region_size=25.0)
+    p2 = HierarchicalAStar(obstacles=obstacles, bounds=BOUNDS, grid_res=5.0, region_size=25.0)
+    assert p1.graph is p2.graph
 
-    greedy_policy = EnergyDeadlineAwareGreedyPolicy()
-    latency_policy = LowestLatencyPolicy()
-    edge_policy = EdgeOnlyPolicy()
 
-    greedy_choices = []
-    latency_choices = []
-    edge_choices = []
+def test_hpa_finite_height_overflight_and_spheres():
+    wall_obs = [(100.0, 100.0, 15.0, 35.0)]
+    hpa = HierarchicalAStar(obstacles=wall_obs, bounds=BOUNDS, grid_res=5.0, region_size=25.0, d_safe=5.0, obstacle_margin=2.0)
+    p = hpa.plan_path(np.array([65.0, 100.0, 20.0], dtype=np.float32), np.array([135.0, 100.0, 20.0], dtype=np.float32))
+    assert p is not None and len(p) >= 2
+    for a, b in zip(p, p[1:]):
+        assert not segment_intersects_any_obstacle_3d(a, b, wall_obs, margin=4.5)
 
-    for _ in range(50):
-        # Generate new tasks
-        for j in range(env.num_uavs):
-            env.current_tasks[j] = env.task_gen.sample_task(j, env.current_step, env.rng)
-            c_greedy = greedy_policy.select_offload_action(j, env)
-            c_latency = latency_policy.select_offload_action(j, env)
-            c_edge = edge_policy.select_offload_action(j, env)
+    sphere_obs = ENV_PRESETS["spheres"]
+    hpa_sph = HierarchicalAStar(obstacles=sphere_obs, bounds=BOUNDS, grid_res=5.0, region_size=25.0, d_safe=5.0, obstacle_margin=2.0)
+    sp = hpa_sph.plan_path(np.array([30.0, 30.0, 35.0], dtype=np.float32), np.array([175.0, 175.0, 50.0], dtype=np.float32))
+    assert sp is not None and len(sp) >= 2
+    for a, b in zip(sp, sp[1:]):
+        assert not segment_intersects_any_obstacle_3d(a, b, sphere_obs, margin=4.5)
 
-            greedy_choices.append(c_greedy)
-            latency_choices.append(c_latency)
-            edge_choices.append(c_edge)
 
-    # Edge choice is always index 4 (num_uavs)
-    edge_target = env.num_uavs
-    pct_greedy_edge = (sum(1 for c in greedy_choices if c == edge_target) / len(greedy_choices)) * 100.0
-    pct_latency_edge = (sum(1 for c in latency_choices if c == edge_target) / len(latency_choices)) * 100.0
+def test_hpa_unreachable_and_fallback_flag():
+    # Boxed enclave around (100, 100) cleanly blocks goal at (100, 100, 30)
+    box_obs = [
+        {"type": "cylinder", "cx": 100.0, "cy": 100.0, "radius": 22.0, "height": 98.0},
+    ]
+    hpa = HierarchicalAStar(obstacles=box_obs, bounds=BOUNDS, grid_res=5.0, region_size=25.0)
+    res = hpa.plan_path(np.array([25.0, 25.0, 30.0], dtype=np.float32), np.array([100.0, 100.0, 30.0], dtype=np.float32))
+    assert res is None
 
-    print(f"\n[MEC Analysis] Greedy Edge Choice: {pct_greedy_edge:.1f}%, Latency Edge Choice: {pct_latency_edge:.1f}%")
+    # Tiny abstract limit triggers flat A* fallback explicitly
+    hpa_fb = HierarchicalAStar(
+        obstacles=ENV_PRESETS["benchmark"],
+        bounds=BOUNDS,
+        grid_res=5.0,
+        region_size=25.0,
+        max_abstract_expansions=1,
+        max_fine_expansions=20000,
+    )
+    fb_path = hpa_fb.plan_path(np.array([30.0, 100.0, 50.0], dtype=np.float32), np.array([170.0, 100.0, 50.0], dtype=np.float32))
+    assert hpa_fb.used_fallback is True
+    assert fb_path is not None
 
-    # Verify that Greedy and Lowest-Latency make 100% identical decisions
-    assert greedy_choices == latency_choices, "Energy-Deadline Greedy and Lowest-Latency policies must make identical decisions"
-    # Verify that Edge server is the dominant choice (> 70% even at initial perimeter, and 100% at station)
-    assert pct_greedy_edge >= 70.0, "Greedy policy is dominated by edge offloading"
+
+def test_pure_pursuit_reset_and_arrival():
+    wps = [np.array([0.0, 0.0, 50.0], dtype=np.float32), np.array([40.0, 0.0, 50.0], dtype=np.float32)]
+    ctrl = PurePursuit3DController(wps, v_max=5.0, lookahead_dist=8.0, acceptance_radius=2.0, decel_dist=8.0)
+    _, cmd_vel, _, status = ctrl.step(np.array([5.0, 0.0, 50.0], dtype=np.float32), dt=0.5)
+    assert status == "PATH_FOUND" and np.linalg.norm(cmd_vel) <= 5.0 + 1e-4
+
+    _, stop_vel, _, stop_status = ctrl.step(np.array([39.0, 0.0, 50.0], dtype=np.float32), dt=0.5)
+    assert stop_status == "GOAL_REACHED" and np.allclose(stop_vel, 0.0)

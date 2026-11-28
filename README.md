@@ -1,320 +1,88 @@
-# Experimental regional A* + MAPPO branch
+# Multi-UAV 3D Navigation with Portal-Based HPA* and MAPPO
 
-The new `astar_residual` variant uses a 25 m coarse regional graph, fine A* corridor refinement and validated flat A* fallback. This is a two-resolution planner, not canonical portal-based HPA*. Pure Pursuit supplies a reference displacement and MAPPO learns a bounded residual plus discrete offloading. The actor receives 57 features per UAV (22 original, 14 path features, 21 peer features); the centralized critic receives 180 features. Peer relative motion features are masked outside 25 m; original communication distance features remain available. The original nearest-obstacle feature is masked beyond 25 m. This is not a complete sensor simulation.
+A navigation-only 3D multi-UAV path planning, cooperative navigation, and collision avoidance research framework built on **3D Portal-Based Hierarchical A* (HPA*)** and **Multi-Agent Proximal Policy Optimization (MAPPO)** under **Centralized Training and Decentralized Execution (CTDE)**.
 
-Run from the repository root:
-
-```bash
-python -m unittest discover -s tests -p test_astar_guided.py
-python train.py --model mappo --variant astar_residual --episodes 2 --device cpu --output_dir results/astar_smoke
-python train.py --model mappo --variant astar_residual --episodes 500 --device auto --output_dir results/astar_guided
-python evaluate_astar_guided.py results/astar_guided/checkpoints/best_mappo_astar_residual_agent.pt
-```
-
-The evaluation exports paired-seed trajectories, reference paths, regional routes and fallback flags for three configurations: fixed edge offload, learned offload only, and learned movement plus offload. Existing simulator and legacy benchmark scripts are not yet wired to the new checkpoint. No new performance claims are made; the following original README describes historical experiments, not this new variant. Runtime tests and retraining are required.
+All Mobile Edge Computing (MEC), task-offloading actors, task queues, wireless channel contention models, and MEC rewards have been completely removed from the active pipeline so experiments evaluate pure 3D multi-UAV navigation honestly and reproducibly.
 
 ---
 
-# Multi-UAV 3D Navigation & Mobile Edge Computing: Joint MAPPO & Hierarchical Hybrid Framework
+## Standardized 4-UAV Physics & Observation Specification
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.14-blue.svg)](https://www.python.org/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.0%2B%20%7C%20CUDA%20Ready-ee4c2c.svg)](https://pytorch.org/)
-[![Gymnasium](https://img.shields.io/badge/Gymnasium-0.29%2B-darkgreen.svg)](https://gymnasium.farama.org/)
-[![Tests](https://img.shields.io/badge/Tests-12%2F12%20Passing-brightgreen.svg)](tests/test_framework.py)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![WebGL Simulator](https://img.shields.io/badge/Simulator-Three.js%203D-purple.svg)](http://127.0.0.1:5000)
-
-A comprehensive, publication-grade research framework evaluating **Joint Multi-Agent Reinforcement Learning (MAPPO, CPPO, IPPO, MADDPG)**, **Geometric & Sampling Path Planning (3D A\*, 3D RRT\*, 3D SAPF)**, and **Hierarchical Hybrid Planners (A\* + MAPPO)** for joint continuous 3D multi-UAV trajectory planning and discrete Mobile Edge Computing (MEC) task offloading.
+| Component | Standardized Parameter |
+|---|---|
+| Airspace Bounds | `200 × 200 × 100 m` (`[0,200] × [0,200] × [0,100]`) |
+| Primary Fleet | `num_uavs = 4` simultaneous UAVs (plus explicit Stage-1 `1-UAV` diagnostic flag) |
+| Maximum Airspeed (`v_max`) | `5.0 m/s` |
+| Maximum Acceleration (`a_max`) | `2.0 m/s^2` |
+| Timestep (`delta_t`) | `0.5 s` (`episode_length = 160` steps = `80.0 s`) |
+| Goal Arrival Tolerance (`reach_tolerance`) | `2.0 m` (absorbing freeze on arrival: `stop_on_arrival = True`) |
+| Minimum Inter-UAV Separation (`d_safe`) | `5.0 m` |
+| Physical Obstacle Margin (`obstacle_margin`) | `2.0 m` (`spawn_margin = 4.5 m`) |
+| Local Receptive Field (`sensing_radius`) | `25.0 m` (strictly masked outside 25 m; true 3D finite-height geometry) |
+| Action Space | Normalized continuous 3D movement command in `[-1.0, 1.0]^3` |
+| Observation Dimensions (4 UAVs) | `57`-dim Pure RL (zero planner leakage) · `72`-dim HPA*/A*-guided |
+| Centralized Critic State (4 UAVs) | `137`-dim Pure RL · `197`-dim HPA*/A*-guided |
+| Portal HPA* Defaults | `region_size = 25.0 m`, `voxel_resolution = 5.0 m` |
 
 ---
 
-## 1. Complete Workflow: From Training to Publication Figures
+## Hierarchical Architecture & Control Pipeline
 
 ```mermaid
-flowchart TD
-    A[Environment Setup: CPU / CUDA GPU] --> B[1. Verification Suite: pytest tests/]
-    B --> C[2. Training Pipeline: train.py]
-    C -->|Checkpoint Weights| D[3. Evaluation & Benchmarking: evaluate.py]
-    C -->|Checkpoints & Geometries| E[4. Complex Topographies: run_navigation_experiments.py]
-    E --> F[5. Fleet Scalability Suite: scratch/run_scalable_complex_experiments.py]
-    F --> G[6. Publication Figure Generation: plots/generate_publication_figures.py]
-    G --> H[7. Interactive WebGL 3D Simulator: simulator_server.py]
-    
-    style A fill:#e0f2fe,stroke:#0284c7
-    style C fill:#dcfce7,stroke:#16a34a
-    style G fill:#fef3c7,stroke:#d97706
-    style H fill:#f3e8ff,stroke:#9333ea
+flowchart LR
+    Map["3D Obstacles (Finite Cylinders & Spheres)"] --> HPA["Portal-Based 3D HPA* (25m Regions / 5m Voxels)"]
+    HPA -->|"Global Polylines + Cached Graph"| PP["3D Pure Pursuit Reference Controller"]
+    Obs["Local 25m 3D Sensing + Peers + Goal Unit Dir"] --> Actor["Shared Decentralized MAPPO Actor"]
+    PP -->|"Normalized Ref Action (a_ref)"| Combine["Terminal-Damped Residual Mixing"]
+    Actor -->|"Bounded Residual (w_res * damp * a_res)"| Combine
+    Combine -->|"a_comb -> a_max=2 m/s^2, v_max=5 m/s"| SF["Continuous 3D SafetyFilter + Final Collision Verifier"]
+    SF --> Env["Synchronized 4-UAV Kinematics & Propulsion Energy"]
+    Env -->|"Complete Global State (137/197d)"| Critic["Centralized Critic (Train Only)"]
 ```
 
 ---
 
-## 2. Quick Command Reference Cheat Sheet
+## Primary 6 Comparison Methods (+ Extended Suite)
 
-### Phase 1: Installation & Environment Setup
+1. **`astar`**: Flat 3D A* (`AStar3DPlanner`) + 3D Pure Pursuit
+2. **`hpa`**: Canonical Portal-Based 3D HPA* (`HierarchicalAStar`) + 3D Pure Pursuit
+3. **`astar_orca`**: 3D A* + ORCA Cooperative Reciprocal Velocity Avoidance (`AStarORCABaseline`)
+4. **`ippo`**: Independent PPO (DTDE, true per-agent local values & advantages with active arrival masking)
+5. **`mappo_pure`**: Pure MAPPO (CTDE, 57-dim local sensing only, zero planner leakage)
+6. **`hpa_mappo`**: Proposed Portal 3D HPA* + Pure Pursuit + MAPPO Residual (`72`-dim local + path context)
+
+Extended baselines also available via `--methods`: `rrt_star`, `sapf`, `maddpg`, `cppo`, `astar_mappo`.
+
+---
+
+## Quick Start & Reproducible Commands
+
 ```powershell
-# 1. Create and activate virtual environment
-python -m venv .venv
-.venv\Scripts\Activate.ps1       # Windows PowerShell
-# source .venv/bin/activate      # Linux / macOS
+# 1. Inspect hardware / CPU / PyTorch environment
+python main.py info
 
-# 2. Install base dependencies
-pip install --upgrade pip
-pip install -r requirements.txt
+# 2. Run test suite
+pytest -v
 
-# 3. Verify all 12 physical contracts and safety tests pass
-python -m pytest tests/test_framework.py
+# 3. Sanity learning verification: Stage 1 (1-UAV Empty) & Stage 2 (4-UAV Empty)
+python train.py --algo mappo --policy pure --preset empty --num_uavs 1 --allow_single_uav_diagnostic --episodes 100 --no-curriculum --scenario_mode obstacle_free --reward_profile minimal --seed 42 --output_dir results/nav_only
+python train.py --algo mappo --policy pure --preset empty --num_uavs 4 --episodes 120 --no-curriculum --scenario_mode obstacle_free --reward_profile minimal --seed 42 --output_dir results/nav_only
+
+# 4. Full curriculum training on 4 UAVs (budget example: 1000 episodes; supports 100..20000)
+python train.py --algo mappo --policy hpa_residual --episodes 1000 --rollout_episodes 4 --batch_size 128 --reward_profile minimal --seed 42 --output_dir results/nav_only --device auto
+python train.py --algo mappo --policy pure --episodes 1000 --rollout_episodes 4 --batch_size 128 --reward_profile minimal --seed 42 --output_dir results/nav_only --device auto
+python train.py --algo ippo --policy pure --episodes 1000 --rollout_episodes 4 --batch_size 128 --reward_profile minimal --seed 42 --output_dir results/nav_only --device auto
+
+# 5. Fair Multi-Seed Evaluation (missing RL checkpoints rejected strictly by default)
+python evaluate.py --methods astar hpa astar_orca --preset benchmark --num_episodes 20 --output_dir results/nav_only
+python evaluate.py --preset benchmark --num_episodes 20 --ckpt_ippo results/nav_only/checkpoints/ippo_pure_benchmark_s42/best_model.pt --ckpt_mappo_pure results/nav_only/checkpoints/mappo_pure_benchmark_s42/best_model.pt --ckpt_hpa_mappo results/nav_only/checkpoints/mappo_hpa_residual_benchmark_s42/best_model.pt --output_dir results/nav_only
+
+# 6. Multi-Scenario Classical + HPA* Comparison & Fresh CSV Plots
+python run_navigation_experiments.py --presets benchmark metropolis chokepoint canyon maze spheres --num_episodes 5 --output_dir results/nav_only
+python generate_publication_plots.py --results_dir results/nav_only
+
+# 7. Launch Synchronized 4-UAV WebGL Simulator (AeroPlan 3D)
+python main.py sim --port 5000
 ```
 
----
-
-### Phase 2: Training Pipeline Commands
-
-#### A. Running on CPU (Standard Local Training — Available Now)
-```powershell
-# Train Proposed APF-Assisted Residual MAPPO (Best multi-agent performance)
-python train.py --model mappo --policy_variant residual --episodes 40 --seed 42 --device cpu
-
-# Train Pure MAPPO (End-to-end continuous 3D velocity without nominal prior)
-python train.py --model mappo --policy_variant pure --episodes 40 --seed 42 --device cpu
-
-# Train Independent PPO (IPPO, Decentralized Actor-Critic baseline)
-python train.py --model ippo --episodes 40 --seed 42 --device cpu
-
-# Train Multi-Agent DDPG (MADDPG, Continuous off-policy baseline)
-python train.py --model maddpg --episodes 40 --seed 42 --device cpu
-
-# Train Centralized PPO (CPPO, Joint-action centralized execution baseline)
-python train.py --model cppo --episodes 40 --seed 42 --device cpu
-```
-
-#### B. Running on GPU / CUDA (High-Performance Hardware Acceleration)
-When moving to a workstation or cloud instance with an NVIDIA GPU:
-```powershell
-# 1. Install CUDA-enabled PyTorch (e.g. CUDA 12.1)
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
-
-# 2. Verify CUDA hardware detection
-python -c "import torch; print('CUDA Available:', torch.cuda.is_available(), '| GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'None')"
-
-# 3. Train models on GPU (Scale to 150-300 episodes with higher batch size)
-python train.py --model mappo --policy_variant residual --episodes 150 --seed 42 --device cuda
-python train.py --model mappo --policy_variant pure --episodes 150 --seed 42 --device cuda
-python train.py --model ippo --episodes 150 --seed 42 --device cuda
-python train.py --model maddpg --episodes 150 --seed 42 --device cuda
-python train.py --model cppo --episodes 150 --seed 42 --device cuda
-
-# Automatic hardware device selection (targets CUDA if found, falls back cleanly to CPU)
-python train.py --model mappo --policy_variant residual --episodes 100 --device auto
-```
-
-#### C. Training Ablation Studies
-```powershell
-# Ablation 1: Disable aerodynamic propulsion energy reward shaping
-python train.py --model ablation --ablation no_energy --episodes 40 --device auto
-
-# Ablation 2: Disable analytical safety barrier penalty
-python train.py --model ablation --ablation no_safety --episodes 40 --device auto
-```
-
----
-
-### Phase 3: Evaluation & Benchmarking Commands
-
-#### A. Comprehensive Multi-Seed DRL vs. Classical Baselines
-Runs held-out evaluation seeds across 9 methods, generating aggregated mean $\pm$ standard deviation tables:
-```powershell
-python evaluate.py --device auto --num_seeds 5
-```
-
-#### B. 3D Navigation Benchmark Across Complex Airspace Topographies
-Tests all algorithms under genuine 3D aerodynamics, finite-height cylinders, and obstacle corridors:
-```powershell
-# 1. Standard Benchmark (4 corridor obstacles)
-python run_navigation_experiments.py --preset benchmark --num_uavs 4 --seed 101 --device auto
-
-# 2. Canyon Chokepoint (8 flanking constrictions forming narrow 10m bottleneck passes)
-python run_navigation_experiments.py --preset chokepoint --num_uavs 4 --seed 101 --device auto
-
-# 3. Metropolis Skyscraper City (20 high-rise towers, 50m-92m height)
-python run_navigation_experiments.py --preset metropolis --num_uavs 4 --seed 101 --device auto
-```
-
-#### C. Swarm Fleet Scalability Experiments ($N \in \{4, 6, 8, 12\}$ UAVs)
-Evaluates Ground Edge Server queue saturation, peer relaying, and inter-UAV collision deconfliction under increasing fleet density:
-```powershell
-python scratch/run_scalable_complex_experiments.py
-```
-
----
-
-### Phase 4: Publication Figure Generation Commands
-
-Regenerate all publication-grade figures (both 350 DPI PNG and Vector PDF for LaTeX `\includegraphics`) directly from saved CSV benchmarks **without retraining**:
-```powershell
-# 1. Generate unified master research paper figure suite (Figures 1 to 5)
-python scratch/compile_master_results.py
-
-# 2. Standalone publication figures (Pareto frontiers, power curves, ablation plots)
-python plot_results.py
-```
-
----
-
-### Phase 5: Interactive 3D WebGL Simulator Server
-
-Launch the local interactive simulator backend powered by Flask and Three.js:
-```powershell
-python simulator_server.py
-```
-Open your browser to:
-👉 **`http://127.0.0.1:5000`**
-
-- **Scenario Selector Dropdown**: Switch dynamically between `Benchmark`, `Metropolis (20 Skyscrapers)`, `Chokepoint Canyon (Narrow Pass)`, and `Mixed Spheres`.
-- **Algorithm Switcher**: Select between `3D A*`, `Hierarchical A* + MAPPO`, `APF Residual MAPPO`, and `Pure MAPPO`.
-- **Live 3D Flight Inspection**: Rotate, pan, and zoom around the 3D airspace to inspect drone flight trajectories, speed vectors, obstacle clearance halos, and live decision explanations.
-- **Benchmark Button**: Runs side-by-side comparative benchmarks on the active world layout directly in your browser.
-
----
-
-## 3. Results Folder Architecture & Master Benchmark
-
-All generated benchmark summaries, logs, trained weights, and figures are neatly cataloged in [`results/`](results/):
-
-```text
-results/
-├── README.md                                 # Directory navigation guide
-├── MASTER_RESEARCH_REPORT.md                 # Complete formal scientific benchmark report
-│
-├── benchmarks/                               # Processed empirical benchmark tables
-│   ├── master_multicase_benchmark.csv        # Unified 9-model, 3-scenario comparison
-│   ├── complex_metropolis_benchmark.csv      # 20-Skyscraper city benchmark (all 9 models)
-│   ├── complex_chokepoint_benchmark.csv      # 8-Constriction bottleneck benchmark (all 9 models)
-│   ├── fleet_scalability_benchmark.csv       # Fleet scalability N in {4, 6, 8, 12} UAVs
-│   ├── navigation_benchmark.csv              # Standard benchmark (4 obstacles, 9 models)
-│   └── offloading_distribution.csv           # Local vs Peer vs Edge offload ratios
-│
-├── figures/                                  # Publication figures (350 DPI PNG + Vector PDF)
-│   ├── figure1_multimodel_training_convergence.png / .pdf
-│   ├── figure2_multicase_algorithm_benchmark.png / .pdf
-│   ├── figure3_fleet_scalability_curve.png / .pdf
-│   ├── figure4_pareto_latency_energy_frontier.png / .pdf
-│   └── figure5_3d_metropolis_flight_trajectories.png / .pdf
-│
-├── logs/                                     # Raw episodic training histories
-│   ├── training_logs_mappo_residual.csv      # APF Residual MAPPO (40 episodes)
-│   ├── training_logs_mappo_pure.csv          # Pure MAPPO (40 episodes)
-│   ├── training_logs_ippo.csv                # Independent PPO (40 episodes)
-│   ├── training_logs_maddpg.csv              # Multi-Agent DDPG (40 episodes)
-│   └── training_logs_cppo.csv                # Centralized PPO (40 episodes)
-│
-└── checkpoints/                              # PyTorch neural policy weights (*.pt)
-    ├── best_mappo_residual_agent.pt
-    ├── best_mappo_pure_agent.pt
-    ├── best_ippo_agent.pt
-    ├── best_maddpg_agent.pt
-    └── best_cppo_agent.pt
-```
-
----
-
-## 4. Master Cross-Case Empirical Findings
-
-### A. Environmental Topography Stress Test ($N = 4$ UAVs)
-
-| Topography | Algorithm | Key | Mean Path (m) | Arrival Time (s) | Swarm Energy (kJ) | Safety Interventions | Success Rate (%) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Benchmark**<br>*(4 Cylinders)* | **Hierarchical A\* + MAPPO (Hybrid)** | `hybrid_astar_mappo` | **60.00** | **4.0** | **66.94** | **0** | **100.0%** |
-| | APF Residual MAPPO | `mappo_residual` | 213.28 | 4.0 | 65.27 | 0 | 100.0% |
-| | 3D A\* Baseline | `astar` | 61.15 | 5.0 | 66.77 | 0 | 100.0% |
-| | 3D SAPF (Adaptive Field) | `sapf` | 87.27 | 6.0 | 66.63 | 0 | 100.0% |
-| | 3D RRT\* (Optimal Tree) | `rrt_star` | 76.34 | 6.8 | 66.41 | 0 | 100.0% |
-| | Pure MAPPO (No Guidance) | `mappo_pure` | 26.75 | 100.0 | 67.40 | 74 | 0.0% |
-| | Independent PPO (IPPO) | `ippo` | 166.20 | 100.0 | 65.07 | 88 | 0.0% |
-| | Centralized PPO (CPPO) | `cppo` | 155.13 | 100.0 | 65.10 | 113 | 0.0% |
-| | Multi-Agent DDPG (MADDPG) | `maddpg` | 442.07 | 100.0 | 60.48 | 198 | 0.0% |
-| **Canyon Chokepoint**<br>*(8 Constrictions)* | **Hierarchical A\* + MAPPO (Hybrid)** | `hybrid_astar_mappo` | **73.31** | **5.0** | **66.80** | **0** | **100.0%** |
-| | 3D A\* Baseline | `astar` | 73.31 | 7.0 | 66.58 | 0 | 100.0% |
-| | 3D SAPF (Adaptive Field) | `sapf` | 45.00 | 3.0 | 67.04 | 0 | 100.0% |
-| | 3D RRT\* (Optimal Tree) | `rrt_star` | 99.76 | 8.5 | 66.25 | 0 | 100.0% |
-| | APF Residual MAPPO | `mappo_residual` | 19.19 | 100.0 | 67.24 | 396 | 0.0% (Wall trap) |
-| **Metropolis City**<br>*(20 Skyscrapers)* | **Hierarchical A\* + MAPPO (Hybrid)** | `hybrid_astar_mappo` | **98.25** | **6.8** | **66.60** | **12** | **100.0%** |
-| | 3D A\* Baseline | `astar` | 108.17 | 8.5 | 66.36 | 12 | 100.0% |
-| | 3D SAPF (Adaptive Field) | `sapf` | 161.95 | 13.5 | 65.46 | 36 | 100.0% |
-| | 3D RRT\* (Optimal Tree) | `rrt_star` | 12.70 | 100.0 | 67.24 | 412 | 0.0% |
-| | APF Residual MAPPO | `mappo_residual` | 13.05 | 100.0 | 67.27 | 412 | 0.0% (Maze trap) |
-
-### B. Fleet Scalability Analysis ($N = 4 \to 12$ UAVs)
-
-| Fleet Size $N$ | Algorithm | Mean Task Delay (s) | Energy per UAV (kJ) | Barrier Interventions | Mission Success (%) |
-| :---: | :--- | :---: | :---: | :---: | :---: |
-| **$N = 4$** | **Hierarchical A\* + MAPPO (Hybrid)** | **1.63** | **16.74** | **0.0** | **100.0%** |
-| | 3D A\* Baseline | 2.02 | 16.69 | 0.0 | 100.0% |
-| **$N = 6$** | **Hierarchical A\* + MAPPO (Hybrid)** | **3.44** | **16.77** | **0.0** | **100.0%** |
-| | 3D A\* Baseline | 5.44 | 16.74 | 0.0 | 100.0% |
-| **$N = 8$** | **Hierarchical A\* + MAPPO (Hybrid)** | **4.32** | **16.76** | **0.0** | **100.0%** |
-| | 3D A\* Baseline | 11.19 | 16.73 | 0.0 | 100.0% |
-| | APF Residual MAPPO | 4.37 | 16.62 | 4.5 | 100.0% |
-| **$N = 12$** | **Hierarchical A\* + MAPPO (Hybrid)** | **7.53** | **16.77** | **0.0** | **100.0%** |
-| | 3D A\* Baseline | 31.45 | 16.74 | 4.0 | 100.0% |
-| | APF Residual MAPPO | 7.48 | 16.63 | 11.0 | 100.0% |
-
----
-
-## 5. Overview of Generated Publication Figures
-
-| Figure | Description | High-Res PNG | Vector PDF |
-| :---: | :--- | :---: | :---: |
-| **Figure 1** | **Multi-Model Training Convergence**: Return, Completion %, Energy, and Interventions with $\pm 1\,\sigma$ variance envelopes comparing all 5 DRL algorithms in one multi-panel figure. | [PNG (350 DPI)](results/figures/figure1_multimodel_training_convergence.png) | [PDF](results/figures/figure1_multimodel_training_convergence.pdf) |
-| **Figure 2** | **Multi-Scenario Benchmark Comparison**: Grouped comparative bar plots comparing all models across Benchmark, Chokepoint, and Metropolis topographies. | [PNG (350 DPI)](results/figures/figure2_multicase_algorithm_benchmark.png) | [PDF](results/figures/figure2_multicase_algorithm_benchmark.pdf) |
-| **Figure 3** | **Swarm Fleet Scalability Benchmark ($N \in \{4, 6, 8, 12\}$)**: Task latency queue blowout, energy per UAV, collision interventions, and offload allocation breakdown. | [PNG (350 DPI)](results/figures/figure3_fleet_scalability_curve.png) | [PDF](results/figures/figure3_fleet_scalability_curve.pdf) |
-| **Figure 4** | **Multi-Objective Pareto Frontier**: Total Energy vs. Average Task Delay mapping all methods and swarm sizes with Pareto region shading. | [PNG (350 DPI)](results/figures/figure4_pareto_latency_energy_frontier.png) | [PDF](results/figures/figure4_pareto_latency_energy_frontier.pdf) |
-| **Figure 5** | **3D Coordinated Trajectories in Metropolis Skyscraper City**: 3D spatial plot with 20 obstacles, launch perimeter beacons, and designated stations. | [PNG (350 DPI)](results/figures/figure5_3d_metropolis_flight_trajectories.png) | [PDF](results/figures/figure5_3d_metropolis_flight_trajectories.pdf) |
-
----
-
-## 6. Mathematical Foundations & Physics Modeling
-
-### A. Rotary-Wing Aerodynamics (Zeng et al., 2019)
-The propulsion power consumption $P(v)$ for a rotary-wing UAV flying at horizontal airspeed $v$ follows:
-$$P(v) = \underbrace{P_0 \left(1 + \frac{3v^2}{U_{\text{tip}}^2}\right)}_{\text{Blade Profile Power}} + \underbrace{P_i \left(\sqrt{1 + \frac{v^4}{4v_0^4}} - \frac{v^2}{2v_0^2}\right)^{1/2}}_{\text{Induced Power}} + \underbrace{\frac{1}{2} d_0 \rho s A v^3}_{\text{Parasite Drag Power}}$$
-
-* **Hovering Power**: $P(0) = P_0 + P_i = 79.86\,\text{W} + 88.63\,\text{W} = 168.49\,\text{W}$.
-* **Optimal Cruise Airspeed**: Aerodynamic translational lift produces an energy-minimum cruising speed at $v^* \approx 10.3\,\text{m/s}$ where power drops to $\approx 126.5\,\text{W}$ ($\approx 25\%$ energy savings over hovering).
-
-### B. Wireless OFDMA Communication
-UAVs transmit data over RF channels with pathloss exponent $\alpha = 2.0$:
-$$R_j(d_j) = \frac{B}{K_{\text{tx}}} \log_2\left(1 + \frac{P_{\text{tx}} \beta_0 d_j^{-2}}{\sigma^2}\right)$$
-where $B = 20\,\text{MHz}$, $P_{\text{tx}} = 0.1\,\text{W}$ ($20\,\text{dBm}$), $\beta_0 = -50\,\text{dB}$ at $1\,\text{m}$, and noise spectral power $\sigma^2 = -100\,\text{dBm}$.
-
-### C. Multi-Agent Reinforcement Learning Hierarchy
-1. **Hierarchical A\* + MAPPO (Proposed Hybrid)**: High-level 3D A* graph search precomputes collision-free global waypoints; low-level MAPPO neural policy tracks waypoints using 3D Pure Pursuit ($L = 12.0\,\text{m}$) while dynamically avoiding peer UAVs ($d_{\text{safe}} = 8.0\,\text{m}$) and optimizing multi-tier MEC task offloading.
-2. **APF-Assisted Residual MAPPO**: Actor outputs residual correction $\mathbf{u} = 2.0 \cdot \mathbf{u}_{\text{nom}} + 0.4 \cdot \mathbf{u}_{\text{learned}}$, utilizing nominal potential field guidance.
-3. **Pure MAPPO (CTDE)**: Dual-head actor outputs continuous velocity displacement $\Delta \mathbf{p} \in \mathbb{R}^3$ and discrete offload target $a_{\text{off}} \in \{0, \dots, N\}$. Value critic evaluates centralized global state $S \in \mathbb{R}^{10N}$.
-4. **Independent PPO (IPPO, DTDE)**: Fully decentralized actor and local critic $V_j(o_j)$ operating under partial observability.
-5. **Centralized PPO (CPPO, CTCE)**: Single centralized actor and critic outputting joint action vectors $\mathbf{a} \in \mathbb{R}^{3N}$ for the entire fleet simultaneously.
-6. **Multi-Agent DDPG (MADDPG)**: Continuous deterministic actor-critic with Gumbel-Softmax discrete relaxation and centralized continuous Q-critic $Q(S, A)$.
-
----
-
-## 7. Citation & Defense References
-
-```bibtex
-@article{zeng2019energy,
-  title={Energy-efficient UAV communication with trajectory optimization},
-  author={Zeng, Yong and Zhang, Rui and Lim, Teng Joon},
-  journal={IEEE Transactions on Wireless Communications},
-  volume={16},
-  number={6},
-  pages={3747--3760},
-  year={2017}
-}
-
-@article{yu2022surprising,
-  title={The surprising effectiveness of PPO in cooperative multi-agent games},
-  author={Yu, Chao and Velu, Akash and Vinitsky, Eugene and Gao, Jiaxuan and Wang, Yu and Bayen, Alexandre and Wu, Yi},
-  journal={Advances in Neural Information Processing Systems},
-  volume={35},
-  pages={24611--24624},
-  year={2022}
-}
-```
+See [docs/NAVIGATION_AUDIT_AND_ARCHITECTURE.md](docs/NAVIGATION_AUDIT_AND_ARCHITECTURE.md), [RUN_EXPERIMENT.md](RUN_EXPERIMENT.md), and [RUN_ON_MAC.md](RUN_ON_MAC.md) for detailed guides and audit disclosures.

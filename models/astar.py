@@ -455,6 +455,7 @@ class AStarBaseline:
         self.portals_used: Dict[int, List[np.ndarray]] = {}
         self.replanning_counts: Dict[int, int] = {}
         self.stall_counters: Dict[int, int] = {}
+        self.reference_actions: Dict[int, np.ndarray] = {}
         self.reference_disps: Dict[int, np.ndarray] = {}
         self.active_wp_indices: Dict[int, int] = {}
         self.tracker_statuses: Dict[int, str] = {}
@@ -575,6 +576,7 @@ class AStarBaseline:
         self.portals_used = {}
         self.replanning_counts = {j: 0 for j in range(self.env.num_uavs)}
         self.stall_counters = {j: 0 for j in range(self.env.num_uavs)}
+        self.reference_actions = {}
         self.reference_disps = {}
         self.active_wp_indices = {}
         self.tracker_statuses = {}
@@ -610,21 +612,25 @@ class AStarBaseline:
 
     def _refresh_reference_commands(self) -> None:
         dt = self.env.cfg.physics.delta_t
+        v_max = max(1e-6, float(self.env.cfg.physics.v_max))
         reach_tol = self.env.cfg.physics.reach_tolerance
         for j in range(self.env.num_uavs):
             pos = self.env.positions[j]
             dist_goal = float(np.linalg.norm(pos - self.env.stations[j]))
             if self.env.arrived_flags.get(j, False) or dist_goal <= reach_tol:
+                self.reference_actions[j] = np.zeros(3, dtype=np.float32)
                 self.reference_disps[j] = np.zeros(3, dtype=np.float32)
                 self.active_wp_indices[j] = max(0, len(self.controllers[j].waypoints) - 1)
                 self.tracker_statuses[j] = "GOAL_REACHED"
                 continue
             if not self.path_valid[j] or len(self.controllers[j].waypoints) < 2:
+                self.reference_actions[j] = np.zeros(3, dtype=np.float32)
                 self.reference_disps[j] = np.zeros(3, dtype=np.float32)
                 self.active_wp_indices[j] = 0
                 self.tracker_statuses[j] = "NO_PATH_FOUND"
                 continue
             _, cmd_vel, wp_idx, trk_status = self.controllers[j].step(pos, dt=dt)
+            self.reference_actions[j] = np.clip(cmd_vel / v_max, -1.0, 1.0).astype(np.float32)
             self.reference_disps[j] = (cmd_vel * dt).astype(np.float32)
             self.active_wp_indices[j] = int(wp_idx)
             self.tracker_statuses[j] = trk_status
@@ -690,7 +696,7 @@ class AStarBaseline:
             for j in range(self.env.num_uavs):
                 exec_disp = (self.env.positions[j] - self._prev_positions[j]).astype(np.float32)
                 if not self.env.arrived_flags.get(j, False) and self.path_valid.get(j, False):
-                    if float(np.linalg.norm(exec_disp)) < 0.25 and float(np.linalg.norm(self.reference_disps[j])) > 0.5:
+                    if float(np.linalg.norm(exec_disp)) < 0.1 and float(np.linalg.norm(self.reference_disps[j])) > 0.3:
                         self.stall_counters[j] += 1
                     else:
                         self.stall_counters[j] = 0
@@ -701,7 +707,7 @@ class AStarBaseline:
             self._refresh_reference_commands()
             self._last_step_seen = self.env.current_step
 
-        return {j: np.copy(self.reference_disps[j]) for j in range(self.env.num_uavs)}
+        return {j: np.copy(self.reference_actions[j]) for j in range(self.env.num_uavs)}
 
     def simulate_trajectory(
         self,

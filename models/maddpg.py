@@ -30,7 +30,7 @@ class MADDPGActor(nn.Module):
         super().__init__()
         self.obs_dim = int(obs_dim)
         self.hidden_dim = int(hidden_dim)
-        self.action_scale = float(action_scale if action_scale is not None else (float(v_max) * float(delta_t)))
+        self.action_scale = float(action_scale if action_scale is not None else 1.0)
 
         self.net = nn.Sequential(
             nn.Linear(self.obs_dim, self.hidden_dim),
@@ -153,7 +153,7 @@ class MADDPGAgent:
         self.batch_size = int(batch_size)
         self.max_grad_norm = float(max_grad_norm)
         self.total_action_dim = 3 * self.num_uavs
-        self.noise_std = 0.25 * (self.v_max * self.delta_t)
+        self.noise_std = 0.25
 
         self.actor = MADDPGActor(self.obs_dim, self.hidden_dim, self.v_max, self.delta_t).to(self.device)
         self.actor_target = MADDPGActor(self.obs_dim, self.hidden_dim, self.v_max, self.delta_t).to(self.device)

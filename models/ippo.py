@@ -61,6 +61,7 @@ class IPPORolloutBuffer:
         self.log_probs: List[np.ndarray] = []
         self.rewards: List[np.ndarray] = []
         self.values: List[np.ndarray] = []
+        self.active_masks: List[np.ndarray] = []
         self.dones: List[float] = []
         self.episode_ends: List[bool] = []
         self.terminateds: List[bool] = []
@@ -81,11 +82,16 @@ class IPPORolloutBuffer:
         values_dict: Dict[int, float],
         terminated: Optional[bool] = None,
         next_values_dict: Optional[Dict[int, float]] = None,
+        active_mask_dict: Optional[Dict[int, bool]] = None,
     ) -> None:
         obs_arr = np.stack([np.asarray(obs_dict[j], dtype=np.float32) for j in range(self.num_uavs)], axis=0)
         act_arr = np.stack([np.asarray(actions_dict[j], dtype=np.float32) for j in range(self.num_uavs)], axis=0)
         lp_arr = np.array([float(log_probs_dict[j]) for j in range(self.num_uavs)], dtype=np.float32)
         val_arr = np.array([float(values_dict[j]) for j in range(self.num_uavs)], dtype=np.float32)
+        if active_mask_dict is not None:
+            mask_arr = np.array([0.0 if bool(active_mask_dict.get(j, False)) else 1.0 for j in range(self.num_uavs)], dtype=np.float32)
+        else:
+            mask_arr = np.ones((self.num_uavs,), dtype=np.float32)
 
         if isinstance(rewards_dict, dict):
             rew_arr = np.array([float(rewards_dict[j]) for j in range(self.num_uavs)], dtype=np.float32)
@@ -104,6 +110,7 @@ class IPPORolloutBuffer:
         self.log_probs.append(lp_arr)
         self.rewards.append(rew_arr)
         self.values.append(val_arr)
+        self.active_masks.append(mask_arr)
         self.dones.append(1.0 if done else 0.0)
         self.episode_ends.append(is_end)
         self.terminateds.append(is_term)
@@ -267,16 +274,22 @@ class IPPOAgent:
         obs_t = torch.tensor(np.asarray(buf.obs, dtype=np.float32), device=self.device).reshape(-1, self.obs_dim)
         acts_t = torch.tensor(np.asarray(buf.actions, dtype=np.float32), device=self.device).reshape(-1, 3)
         old_lp_t = torch.tensor(np.asarray(buf.log_probs, dtype=np.float32), device=self.device).reshape(-1)
+        mask_np = np.asarray(buf.active_masks, dtype=np.float32).reshape(-1) if buf.active_masks else np.ones(obs_t.shape[0], dtype=np.float32)
+        mask_t = torch.tensor(mask_np, dtype=torch.float32, device=self.device)
 
         adv_np = np.asarray(buf.advantages, dtype=np.float32).reshape(-1)
         ret_np = np.asarray(buf.returns, dtype=np.float32).reshape(-1)
         val_np = np.asarray(buf.values, dtype=np.float32).reshape(-1)
-        var_y = float(np.var(ret_np))
-        explained_var = 0.0 if var_y < 1e-8 else float(1.0 - np.var(ret_np - val_np) / var_y)
-
-        if adv_np.size > 1:
-            adv_norm = (adv_np - adv_np.mean()) / (adv_np.std() + 1e-8)
+        active_idx = mask_np > 0.5
+        if np.any(active_idx):
+            var_y = float(np.var(ret_np[active_idx]))
+            explained_var = 0.0 if var_y < 1e-8 else float(1.0 - np.var(ret_np[active_idx] - val_np[active_idx]) / var_y)
+            act_adv = adv_np[active_idx]
+            adv_mean = float(act_adv.mean())
+            adv_std = float(act_adv.std()) + 1e-8
+            adv_norm = ((adv_np - adv_mean) / adv_std).astype(np.float32)
         else:
+            explained_var = 0.0
             adv_norm = adv_np
 
         adv_t = torch.tensor(adv_norm, dtype=torch.float32, device=self.device)
@@ -290,18 +303,21 @@ class IPPOAgent:
             perm = np.random.permutation(N_total)
             for start in range(0, N_total, mb_size):
                 idx = torch.tensor(perm[start : start + mb_size], dtype=torch.long, device=self.device)
+                mb_m = mask_t[idx]
+                m_sum = mb_m.sum().clamp_min(1.0)
                 new_lp, ent = self.actor.evaluate_actions(obs_t[idx], acts_t[idx])
                 log_ratio = torch.clamp(new_lp - old_lp_t[idx], -20.0, 20.0)
                 ratio = torch.exp(log_ratio)
 
                 with torch.no_grad():
-                    kls.append(float(((ratio - 1.0) - log_ratio).mean().item()))
-                    clips.append(float(((ratio - 1.0).abs() > self.clip_epsilon).float().mean().item()))
+                    kls.append(float((((ratio - 1.0) - log_ratio) * mb_m).sum().item() / m_sum.item()))
+                    clips.append(float((((ratio - 1.0).abs() > self.clip_epsilon).float() * mb_m).sum().item() / m_sum.item()))
 
                 surr1 = ratio * adv_t[idx]
                 surr2 = torch.clamp(ratio, 1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon) * adv_t[idx]
-                p_loss = -torch.min(surr1, surr2).mean()
-                total_a = p_loss - self.entropy_coef * ent.mean()
+                p_loss = -(torch.min(surr1, surr2) * mb_m).sum() / m_sum
+                ent_mean = (ent * mb_m).sum() / m_sum
+                total_a = p_loss - self.entropy_coef * ent_mean
 
                 self.actor_opt.zero_grad()
                 total_a.backward()
@@ -309,7 +325,7 @@ class IPPOAgent:
                 self.actor_opt.step()
 
                 val_pred = self.critic(obs_t[idx])
-                c_loss = 0.5 * ((val_pred - ret_t[idx]) ** 2).mean() * self.value_loss_coef
+                c_loss = 0.5 * (((val_pred - ret_t[idx]) ** 2) * mb_m).sum() / m_sum * self.value_loss_coef
                 self.critic_opt.zero_grad()
                 c_loss.backward()
                 c_gnorms.append(float(nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm).item()))
@@ -317,7 +333,7 @@ class IPPOAgent:
 
                 actor_losses.append(float(p_loss.item()))
                 critic_losses.append(float(c_loss.item()))
-                entropies.append(float(ent.mean().item()))
+                entropies.append(float(ent_mean.item()))
 
         buf.clear()
         mean_a = float(np.mean(actor_losses)) if actor_losses else 0.0

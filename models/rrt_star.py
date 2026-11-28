@@ -344,8 +344,8 @@ class RRTStarBaseline:
                 continue
 
             _, cmd_vel, _, _ = ctrl.step(pos, dt=p_cfg.delta_t)
-            disp = (cmd_vel * p_cfg.delta_t).astype(np.float32)
-            actions[j] = disp
+            v_max = max(1e-6, float(p_cfg.v_max))
+            actions[j] = np.clip(cmd_vel / v_max, -1.0, 1.0).astype(np.float32)
 
         return actions
 

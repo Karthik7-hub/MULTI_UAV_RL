@@ -1,99 +1,67 @@
-"""
-Test Suite: Observation Consistency Between Training Environment and Inference.
-Verifies:
-1. Shape contract (canonical 22 dimensions).
-2. Normalization bounds and feature scales.
-3. Parity between MultiUAVEnv._get_observations() and build_single_uav_obs().
-4. Correctness of obstacle vector, peer distances, edge RF rate, and clearance tangent.
-5. Safe failure when invalid inputs are provided.
-"""
+"""Tests for Local 3D Receptive Field, Pure RL Non-Leakage, and Critic State Completeness."""
 
 import numpy as np
-import pytest
-from config import MasterConfig
-from env.multi_uav_env import MultiUAVEnv
-from env.observation_builder import build_single_uav_obs, compute_data_rate_to_edge, OBS_DIM
 
-def test_obs_shape_and_dtype():
-    pos = np.array([50.0, 50.0, 30.0], dtype=np.float32)
-    vel = np.array([5.0, 0.0, 0.0], dtype=np.float32)
-    station = np.array([100.0, 100.0, 50.0], dtype=np.float32)
-    edge = np.array([100.0, 100.0, 0.0], dtype=np.float32)
-    obs_list = [(142.5, 100.0, 10.0, 80.0)]
+from config import get_preset_config
+from env import AStarGuidedEnv, MultiUAVEnv
+from env.observation_builder import NavigationObservationSpec
 
-    obs = build_single_uav_obs(pos, vel, station, edge, obs_list)
-    assert isinstance(obs, np.ndarray)
-    assert obs.shape == (OBS_DIM,)
-    assert obs.shape == (22,)
-    assert obs.dtype == np.float32
 
-def test_obs_normalization_ranges():
-    pos = np.array([100.0, 100.0, 50.0], dtype=np.float32)
-    vel = np.array([15.0, -15.0, 0.0], dtype=np.float32)
-    station = np.array([20.0, 20.0, 50.0], dtype=np.float32)
-    edge = np.array([100.0, 100.0, 0.0], dtype=np.float32)
-    obs_list = [(140.0, 100.0, 10.0, 85.0)]
+def test_navigation_observation_and_critic_dimensions():
+    spec_pure = NavigationObservationSpec(num_uavs=4, has_path_context=False)
+    assert spec_pure.obs_dim == 57
+    assert spec_pure.critic_state_dim == 137
 
-    obs = build_single_uav_obs(
-        pos, vel, station, edge, obs_list,
-        task_features=(1.5e9, 3.0e6, 3.0),
-        peer_positions=[np.array([100.0, 120.0, 50.0]), np.array([80.0, 100.0, 50.0]), np.array([100.0, 80.0, 50.0])]
-    )
+    spec_guided = NavigationObservationSpec(num_uavs=4, has_path_context=True)
+    assert spec_guided.obs_dim == 72
+    assert spec_guided.critic_state_dim == 197
 
-    # Position normalized by 200.0
-    np.testing.assert_allclose(obs[0:3], [0.5, 0.5, 0.25], rtol=1e-5)
-    # Velocity normalized by 15.0
-    np.testing.assert_allclose(obs[3:6], [1.0, -1.0, 0.0], rtol=1e-5)
-    # Station vector (20-100, 20-100, 50-50)/200.0 = [-0.4, -0.4, 0.0]
-    np.testing.assert_allclose(obs[6:9], [-0.4, -0.4, 0.0], rtol=1e-5)
-    # Distance: sqrt(80^2 + 80^2)/200 = 113.137 / 200 = 0.565685
-    assert abs(obs[9] - (np.sqrt(12800.0) / 200.0)) < 1e-4
-    # Task features: (1.5e9/1.5e9, 3.0e6/3.0e6, 3.0/3.0) = [1.0, 1.0, 1.0]
-    np.testing.assert_allclose(obs[10:13], [1.0, 1.0, 1.0], rtol=1e-5)
-    # Channel rate feature: > 0.0
-    assert obs[13] > 0.0
-    # Peer distances: 20m / 200m = 0.1
-    np.testing.assert_allclose(obs[14:17], [0.1, 0.1, 0.1], rtol=1e-5)
-    # Closest obstacle surface distance: obstacle at (140, 100), r=10. pos at (100, 100).
-    # d_xy = 40, d_surf = 30. Normalized / 50 = 0.6
-    assert abs(obs[19] - 0.6) < 1e-4
-    # Obstacle direction: points towards (140, 100) from (100, 100) -> [1.0, 0.0]
-    np.testing.assert_allclose(obs[17:19], [1.0, 0.0], atol=1e-4)
-    # Tangent features (indices 20:22)
-    assert np.linalg.norm(obs[20:22]) <= 1.01
+    env_p = MultiUAVEnv(get_preset_config("benchmark"), has_path_context=False)
+    o_p, s_p = env_p.reset(seed=7)
+    assert o_p[0].shape == (57,) and s_p.shape == (137,)
 
-def test_multi_uav_env_parity():
-    cfg = MasterConfig()
-    env = MultiUAVEnv(cfg)
-    obs_env, _ = env.reset(seed=42)
+    env_g = AStarGuidedEnv(get_preset_config("benchmark"), planner_type="hpa")
+    o_g, s_g = env_g.reset(seed=7)
+    assert o_g[0].shape == (72,) and s_g.shape == (197,)
 
-    edge_pos = np.array(cfg.airspace.edge_server_pos)
 
-    for j in range(env.num_uavs):
-        pos_j = env.positions[j]
-        vel_j = env.velocities[j]
-        st_j = env.stations[j]
-        peers = [env.positions[k] for k in range(env.num_uavs) if k != j]
-        task = env.current_tasks[j]
-        task_f = (task.cycles, task.data_size, task.deadline) if task else None
+def test_local_sensing_radius_masks_distant_obstacles_and_peers():
+    cfg = get_preset_config("empty", num_uavs=4)
+    cfg.perception.sensing_radius = 25.0
+    env = MultiUAVEnv(cfg, has_path_context=False)
 
-        obs_builder = build_single_uav_obs(
-            pos=pos_j,
-            vel=vel_j,
-            station_pos=st_j,
-            edge_pos=edge_pos,
-            obstacles=cfg.airspace.obstacles,
-            task_features=task_f,
-            peer_positions=peers,
-            comm_model=env.comm,
-            v_max=cfg.physics.v_max,
-            airspace_bound=200.0,
-            num_peers_expected=env.num_uavs - 1,
-        )
+    # Place tall cylinder 80m away and another short obstacle below UAV z=50 (z_max=15 -> 35m vertical gap > 25m!)
+    obs_test = [
+        (180.0, 180.0, 10.0, 90.0),
+        (25.0, 25.0, 8.0, 15.0),
+    ]
+    starts = {
+        0: np.array([25.0, 25.0, 50.0], dtype=np.float32),
+        1: np.array([40.0, 25.0, 50.0], dtype=np.float32),  # 15m <= 25m -> visible
+        2: np.array([160.0, 25.0, 50.0], dtype=np.float32), # 135m > 25m -> masked
+        3: np.array([25.0, 160.0, 50.0], dtype=np.float32), # 135m > 25m -> masked
+    }
+    goals = {j: np.array([100.0, 100.0 + 10 * j, 50.0], dtype=np.float32) for j in range(4)}
+    obs, _ = env.reset(seed=1, start_positions=starts, goal_positions=goals, obstacles=obs_test)
 
-        np.testing.assert_allclose(
-            obs_env[j], obs_builder,
-            rtol=1e-5, atol=1e-5,
-            err_msg=f"Discrepancy found between MultiUAVEnv and build_single_uav_obs for UAV {j}"
-        )
+    v0 = obs[0]
+    # Header = 16 dims; Obstacle block [16:31]: 3 obstacles x 5 feats -> visibility flag at +4
+    obs_vis = [v0[16 + 5 * m + 4] for m in range(3)]
+    assert all(f == 0.0 for f in obs_vis), f"Expected 0 visible obstacles (>25m height/dist), got {obs_vis}"
 
+    # Tangent block [31:33] -> zero when no sensed obstacles
+    assert np.allclose(v0[31:33], 0.0)
+
+    # Peer block [33:57]: 3 peers x 8 feats -> peer #1 (offset 1, +15m on X -> +0.6 norm) visible, #2 & #3 masked!
+    assert np.allclose(v0[33:36], [0.6, 0.0, 0.0])
+    peer_vis = [v0[33 + 8 * p + 7] for p in range(3)]
+    assert peer_vis == [1.0, 0.0, 0.0], f"Unexpected peer visibility masks: {peer_vis}"
+
+
+def test_pure_mappo_has_zero_path_guidance_leakage():
+    cfg = get_preset_config("benchmark", num_uavs=4)
+    env_p = MultiUAVEnv(cfg, has_path_context=False)
+    o_p, _ = env_p.reset(seed=7)
+    assert not hasattr(env_p, "reference_actions")
+    assert not hasattr(env_p, "global_paths")
+    assert len(o_p[0]) == env_p.obs_spec.base_obs_dim == 57

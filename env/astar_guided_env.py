@@ -1,18 +1,8 @@
 """Hierarchical Guided Multi-UAV Environment (HPA* / Flat A* + Pure Pursuit + MAPPO).
 
-Navigation-only authoritative execution pipeline shared identically across:
-- MAPPO training (`train.py`)
-- Multi-seed comparative benchmarking (`evaluate.py`, `run_navigation_experiments.py`)
-- Synchronized 4-UAV WebGL simulator (`simulator/flight_engine.py`)
-
-Features:
-- Configurable global 3D planner: portal-based 3D HPA* ('hpa') or flat 3D A* ('astar')
-- Waypoint-based 3D Pure Pursuit reference tracking
-- Bounded, terminal-damped MAPPO residual movement correction (zero APF leakage)
-- Strictly bounded local 3D sensing radius (default: 25.0 m)
-- Safe continuous replanning on deviation or controller stall (never cuts through obstacles)
-- Synchronized 4-UAV transitions, continuous swept safety filtering, and normalized
-  navigation-only rewards (route-independent by default; explicit corridor ablation toggle).
+Navigation-only authoritative execution pipeline operating in standardized
+normalized action space `[-1, 1]^3` with `v_max=5.0 m/s`, `a_max=2.0 m/s^2`,
+`delta_t=0.5 s`, `reach_tolerance=2.0 m`, and `d_safe=5.0 m`.
 """
 
 import time
@@ -31,31 +21,27 @@ from models.hpa import HierarchicalAStar
 
 
 def combine_guided_movement(
-    ref_disp: np.ndarray,
+    ref_action: np.ndarray,
     raw_correction: np.ndarray,
     dist_to_goal: float,
     arrived: bool,
     path_valid: bool,
-    v_max: float,
-    delta_t: float,
     reach_tolerance: float,
     decel_dist: float,
     residual_weight: float = 1.0,
-    residual_max_ratio: float = 0.3,
+    residual_max_ratio: float = 0.35,
     apply_terminal_damping: bool = True,
 ) -> Dict[str, Any]:
-    """Combines waypoint-tracker reference displacement with bounded MAPPO movement correction.
+    """Combines normalized reference command with bounded MAPPO residual correction in [-1, 1]^3.
 
     Implements:
-        combined_disp = ref_disp + residual_weight * damping * bounded_correction
-    with consistent units (meters per step), arrival lock, no-path safety hold,
-    exact zero-residual pass-through (`residual_weight == 0.0`), and speed limit
-    `||combined_disp|| <= v_max * delta_t`.
+        combined_action = ref_action + residual_weight * damping * bounded_correction
+    with L2-norm capping `||combined_action|| <= 1.0`, absorbing arrival lock,
+    no-path safety hold, and exact zero-residual pass-through (`residual_weight == 0.0`).
     """
-    ref_arr = np.asarray(ref_disp, dtype=np.float32)
+    ref_arr = np.asarray(ref_action, dtype=np.float32)
     corr_raw = np.asarray(raw_correction, dtype=np.float32)
-    max_disp = max(1e-6, float(v_max) * float(delta_t))
-    max_corr = max(0.0, float(residual_max_ratio) * max_disp)
+    max_corr = max(0.0, float(residual_max_ratio))
 
     corr_norm = float(np.linalg.norm(corr_raw))
     if corr_norm > max_corr and corr_norm > 1e-8:
@@ -66,11 +52,11 @@ def combine_guided_movement(
     if arrived or dist_to_goal <= reach_tolerance or not path_valid:
         zeros = np.zeros(3, dtype=np.float32)
         return {
-            "reference_disp": zeros,
+            "reference_action": zeros,
             "raw_correction": corr_raw,
             "bounded_correction": zeros if (arrived or not path_valid) else bounded_corr,
             "weighted_correction": zeros,
-            "combined_disp": zeros,
+            "combined_action": zeros,
             "damping": 0.0,
         }
 
@@ -79,7 +65,6 @@ def combine_guided_movement(
     else:
         damping = 1.0
 
-    # Zero residual weight eliminates actor movement influence identically
     if float(residual_weight) == 0.0:
         weighted_corr = np.zeros(3, dtype=np.float32)
         combined = ref_arr.copy()
@@ -88,15 +73,15 @@ def combine_guided_movement(
         combined = (ref_arr + weighted_corr).astype(np.float32)
 
     comb_norm = float(np.linalg.norm(combined))
-    if comb_norm > max_disp and comb_norm > 1e-8:
-        combined = (combined * (max_disp / comb_norm)).astype(np.float32)
+    if comb_norm > 1.0 and comb_norm > 1e-8:
+        combined = (combined / comb_norm).astype(np.float32)
 
     return {
-        "reference_disp": ref_arr,
+        "reference_action": ref_arr,
         "raw_correction": corr_raw,
         "bounded_correction": bounded_corr,
         "weighted_correction": weighted_corr,
-        "combined_disp": combined,
+        "combined_action": combined,
         "damping": damping,
     }
 
@@ -174,7 +159,6 @@ class AStarGuidedEnv(MultiUAVEnv):
         )
 
     def _plan_single_uav(self, start: np.ndarray, goal: np.ndarray) -> Dict[str, Any]:
-        """Plans a collision-free 3D path for one UAV, falling back to physical margin if needed."""
         t0 = time.perf_counter()
         waypoints, _, explored = self.planner.plan_path_with_details(start, goal)
         abs_exp = int(getattr(self.planner, "abstract_expansions", 0))
@@ -184,8 +168,6 @@ class AStarGuidedEnv(MultiUAVEnv):
         abstract_path = [np.copy(p) for p in getattr(self.planner, "abstract_path", [])]
         portals_used = [np.copy(p) for p in getattr(self.planner, "portals_used", [])]
 
-        # If start/goal sits inside d_safe/2 buffer after a peer evasion nudge,
-        # retry strictly with physical obstacle_margin (never straight-line through obstacles).
         if waypoints is None:
             tight_planner = self._build_planner(d_safe_override=0.0, margin_override=self.cfg.physics.obstacle_margin)
             waypoints, _, explored = tight_planner.plan_path_with_details(start, goal)
@@ -235,6 +217,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         self.replanning_counts: Dict[int, int] = {j: 0 for j in range(self.num_uavs)}
         self.stall_counters: Dict[int, int] = {j: 0 for j in range(self.num_uavs)}
         self._prev_rem_path_dist: Dict[int, float] = {}
+        self.reference_actions: Dict[int, np.ndarray] = {}
         self.reference_disps: Dict[int, np.ndarray] = {}
         self.active_wp_indices: Dict[int, int] = {}
         self.tracker_statuses: Dict[int, str] = {}
@@ -270,31 +253,33 @@ class AStarGuidedEnv(MultiUAVEnv):
         self._refresh_reference_commands()
 
     def _refresh_reference_commands(self) -> None:
-        """Computes next reference Pure Pursuit commands without advancing simulation time."""
         dt = self.cfg.physics.delta_t
+        v_max = max(1e-6, float(self.cfg.physics.v_max))
         reach_tol = self.cfg.physics.reach_tolerance
         for j in range(self.num_uavs):
             pos = self.positions[j]
             dist_goal = float(np.linalg.norm(pos - self.stations[j]))
             if self.arrived_flags[j] or dist_goal <= reach_tol:
+                self.reference_actions[j] = np.zeros(3, dtype=np.float32)
                 self.reference_disps[j] = np.zeros(3, dtype=np.float32)
                 self.active_wp_indices[j] = max(0, len(self.controllers[j].waypoints) - 1)
                 self.tracker_statuses[j] = "GOAL_REACHED"
                 continue
 
             if not self.path_valid[j] or len(self.controllers[j].waypoints) < 2:
+                self.reference_actions[j] = np.zeros(3, dtype=np.float32)
                 self.reference_disps[j] = np.zeros(3, dtype=np.float32)
                 self.active_wp_indices[j] = 0
                 self.tracker_statuses[j] = "NO_PATH_FOUND"
                 continue
 
             _, cmd_vel, wp_idx, trk_status = self.controllers[j].step(pos, dt=dt)
+            self.reference_actions[j] = np.clip(cmd_vel / v_max, -1.0, 1.0).astype(np.float32)
             self.reference_disps[j] = (cmd_vel * dt).astype(np.float32)
             self.active_wp_indices[j] = int(wp_idx)
             self.tracker_statuses[j] = trk_status
 
     def _maybe_replan_uav(self, j: int) -> None:
-        """Triggers safe continuous replanning when UAV j deviates excessively or stalls."""
         if self.arrived_flags[j]:
             return
         pos = self.positions[j]
@@ -402,9 +387,9 @@ class AStarGuidedEnv(MultiUAVEnv):
         self,
         actions: Dict[int, Any],
     ) -> Tuple[Dict[int, np.ndarray], np.ndarray, float, bool, Dict[str, Any]]:
-        """Executes one synchronized multi-UAV guided transition and safety-filtered update."""
         p_cfg = self.cfg.physics
         r_cfg = self.cfg.rewards
+        max_disp = p_cfg.v_max * p_cfg.delta_t
         prev_positions = {j: np.copy(self.positions[j]) for j in range(self.num_uavs)}
         prev_dists = {j: float(np.linalg.norm(prev_positions[j] - self.stations[j])) for j in range(self.num_uavs)}
 
@@ -413,13 +398,11 @@ class AStarGuidedEnv(MultiUAVEnv):
         for j in range(self.num_uavs):
             raw_corr = self._extract_move_action(actions[j])
             comb = combine_guided_movement(
-                ref_disp=self.reference_disps.get(j, np.zeros(3, dtype=np.float32)),
+                ref_action=self.reference_actions.get(j, np.zeros(3, dtype=np.float32)),
                 raw_correction=raw_corr,
                 dist_to_goal=prev_dists[j],
                 arrived=self.arrived_flags[j],
                 path_valid=self.path_valid.get(j, False),
-                v_max=p_cfg.v_max,
-                delta_t=p_cfg.delta_t,
                 reach_tolerance=p_cfg.reach_tolerance,
                 decel_dist=self.cfg.planner.decel_dist,
                 residual_weight=self.residual_weight,
@@ -427,9 +410,8 @@ class AStarGuidedEnv(MultiUAVEnv):
                 apply_terminal_damping=self.apply_terminal_damping,
             )
             cmd_records[j] = comb
-            applied_actions[j] = comb["combined_disp"]
+            applied_actions[j] = comb["combined_action"]
 
-        # Execute base physics, continuous safety filter, propulsion energy, and base rewards
         _, _, total_reward, base_done, info = super().step(applied_actions)
 
         executed_disps: Dict[int, np.ndarray] = {}
@@ -443,7 +425,7 @@ class AStarGuidedEnv(MultiUAVEnv):
             exec_disp = (self.positions[j] - prev_positions[j]).astype(np.float32)
             executed_disps[j] = exec_disp
             if not self.arrived_flags[j] and self.path_valid.get(j, False):
-                if float(np.linalg.norm(exec_disp)) < 0.25 and float(np.linalg.norm(self.reference_disps[j])) > 0.5:
+                if float(np.linalg.norm(exec_disp)) < 0.1 and float(np.linalg.norm(self.reference_disps[j])) > 0.3:
                     self.stall_counters[j] += 1
                 else:
                     self.stall_counters[j] = 0
@@ -480,15 +462,14 @@ class AStarGuidedEnv(MultiUAVEnv):
         info["reward_components"]["path_progress"] = float(comp_path_prog_sum)
         info["reward_components"]["deviation"] = float(comp_dev_sum)
 
-        # Update next-step reference commands and rebuild guided observations cleanly
         self._refresh_reference_commands()
         obs = self._get_observations()
         state = self._get_global_state()
 
-        info["reference_disps"] = {j: cmd_records[j]["reference_disp"].copy() for j in range(self.num_uavs)}
-        info["learned_corrections"] = {j: cmd_records[j]["bounded_correction"].copy() for j in range(self.num_uavs)}
-        info["weighted_corrections"] = {j: cmd_records[j]["weighted_correction"].copy() for j in range(self.num_uavs)}
-        info["combined_disps"] = {j: cmd_records[j]["combined_disp"].copy() for j in range(self.num_uavs)}
+        info["reference_disps"] = {j: (cmd_records[j]["reference_action"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
+        info["learned_corrections"] = {j: (cmd_records[j]["bounded_correction"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
+        info["weighted_corrections"] = {j: (cmd_records[j]["weighted_correction"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
+        info["combined_disps"] = {j: (cmd_records[j]["combined_action"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
         info["executed_disps"] = {j: executed_disps[j].copy() for j in range(self.num_uavs)}
         info["path_deviations"] = path_deviations
         info["path_progress"] = path_progress

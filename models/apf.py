@@ -211,21 +211,19 @@ class SAPFBaseline:
             d_final = float(np.linalg.norm(goal - pos))
             arrived = self.env.arrived_flags.get(j, False)
             if (p_cfg.stop_on_arrival and arrived) or d_final <= p_cfg.reach_tolerance:
-                disp = np.zeros(3, dtype=np.float32)
+                norm_act = np.zeros(3, dtype=np.float32)
             else:
                 f_norm = float(np.linalg.norm(f_net))
                 if f_norm > 1e-4:
-                    disp = (f_net / f_norm) * min(f_norm * p_cfg.delta_t, max_disp)
-                    # Smooth deceleration near goal
-                    if d_final < max_disp:
-                        step_cap = max(0.5, d_final)
-                        disp_n = float(np.linalg.norm(disp))
-                        if disp_n > step_cap:
-                            disp = disp * (step_cap / disp_n)
+                    speed_cmd = min(f_norm, p_cfg.v_max)
+                    if d_final < 2.0 * p_cfg.v_max * p_cfg.delta_t:
+                        speed_cmd = min(speed_cmd, max(0.5, d_final / max(1e-4, p_cfg.delta_t * 2.0)))
+                    v_des = (f_net / f_norm) * speed_cmd
+                    norm_act = np.clip(v_des / max(1e-6, p_cfg.v_max), -1.0, 1.0).astype(np.float32)
                 else:
-                    disp = np.zeros(3, dtype=np.float32)
+                    norm_act = np.zeros(3, dtype=np.float32)
 
-            actions[j] = np.asarray(disp, dtype=np.float32)
+            actions[j] = norm_act
 
         return actions
 

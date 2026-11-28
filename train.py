@@ -31,29 +31,22 @@ from utils.device import DeviceManager, set_global_seeds
 
 
 CURRICULUM_STAGES = [
-    {"stage": 1, "name": "obstacle_free", "modes": ["obstacle_free"], "ratio": 0.60, "min_eps": 25, "gate_sr": 0.75},
-    {"stage": 2, "name": "sparse_obstacles", "modes": ["sparse"], "ratio": 0.75, "min_eps": 35, "gate_sr": 0.70},
-    {"stage": 3, "name": "crossing_flow", "modes": ["crossing"], "ratio": 0.85, "min_eps": 45, "gate_sr": 0.65},
+    {"stage": 1, "name": "obstacle_free", "modes": ["obstacle_free"], "ratio": 1.00, "min_eps": 25, "gate_sr": 0.75},
+    {"stage": 2, "name": "single_obstacle", "modes": ["single_obstacle"], "ratio": 1.00, "min_eps": 30, "gate_sr": 0.70},
+    {"stage": 3, "name": "four_obstacles", "modes": ["sparse"], "ratio": 1.00, "min_eps": 40, "gate_sr": 0.65},
     {
         "stage": 4,
         "name": "corridor_bottleneck",
         "modes": ["corridor", "opposing", "bottleneck"],
         "ratio": 1.00,
-        "min_eps": 60,
+        "min_eps": 55,
         "gate_sr": 0.60,
     },
-    {
-        "stage": 5,
-        "name": "dense_cluttered",
-        "modes": ["dense", "cluttered"],
-        "ratio": 1.00,
-        "min_eps": 75,
-        "gate_sr": 0.55,
-    },
+    {"stage": 5, "name": "eight_obstacles", "modes": ["eight_obstacles"], "ratio": 1.00, "min_eps": 70, "gate_sr": 0.55},
     {
         "stage": 6,
-        "name": "general_3d_unseen",
-        "modes": ["default", "nav_general", "randomized", "unseen"],
+        "name": "twenty_and_unseen",
+        "modes": ["dense", "default", "nav_general", "unseen"],
         "ratio": 1.00,
         "min_eps": 999999,
         "gate_sr": 1.01,
@@ -123,6 +116,7 @@ def build_config_from_args(args: argparse.Namespace) -> MasterConfig:
     cfg.planner.region_size = float(args.region_size)
     cfg.planner.voxel_resolution = float(args.voxel_res)
 
+    cfg.rewards.reward_profile = str(args.reward_profile)
     cfg.rewards.reward_mode = str(args.reward_mode)
 
     cfg.mappo.hidden_dim = int(args.hidden_dim)
@@ -152,11 +146,10 @@ def create_env(cfg: MasterConfig, policy_variant: str) -> MultiUAVEnv:
 def create_agent(args: argparse.Namespace, cfg: MasterConfig, env: MultiUAVEnv) -> Any:
     algo = str(args.algo).lower()
     policy = str(args.policy).lower()
-    max_disp = cfg.physics.v_max * cfg.physics.delta_t
     if policy in ("hpa_residual", "astar_residual"):
-        action_scale = cfg.perception.residual_max_ratio * max_disp
+        action_scale = float(cfg.perception.residual_max_ratio)
     else:
-        action_scale = max_disp
+        action_scale = 1.0
 
     if algo == "mappo":
         return MAPPOAgent(
@@ -246,18 +239,19 @@ def _compose_residual_apf_actions(
     if apf_nav is None:
         return raw_actions
     p_cfg = env.cfg.physics
-    max_disp = p_cfg.v_max * p_cfg.delta_t
+    v_max = max(1e-6, float(p_cfg.v_max))
     peer_positions = {k: env.positions[k] for k in range(env.num_uavs)}
     out: Dict[int, np.ndarray] = {}
     for j in range(env.num_uavs):
         f_net, _ = apf_nav.compute_force(j, env.positions[j], env.stations[j], peer_positions)
         f_norm = float(np.linalg.norm(f_net))
-        base_disp = (f_net / f_norm) * min(f_norm * p_cfg.delta_t, max_disp) if f_norm > 1e-4 else np.zeros(3, dtype=np.float32)
-        comb = (base_disp + float(residual_weight) * raw_actions[j]).astype(np.float32)
+        base_act = ((f_net / f_norm) * min(1.0, f_norm / v_max)) if f_norm > 1e-4 else np.zeros(3, dtype=np.float32)
+        comb = (base_act + float(residual_weight) * raw_actions[j]).astype(np.float32)
         c_norm = float(np.linalg.norm(comb))
-        if c_norm > max_disp and c_norm > 1e-8:
-            comb = (comb * (max_disp / c_norm)).astype(np.float32)
+        if c_norm > 1.0 and c_norm > 1e-8:
+            comb = (comb / c_norm).astype(np.float32)
         out[j] = comb
+    return out
     return out
 
 
@@ -464,7 +458,17 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     rew_comp_acc[k] += float(rc.get(k, 0.0))
 
                 if algo == "mappo":
-                    agent.buffer.add(obs, state, act_dict, lp_dict, reward, done, val_est, terminated=info["terminated"])
+                    agent.buffer.add(
+                        obs,
+                        state,
+                        act_dict,
+                        lp_dict,
+                        reward,
+                        done,
+                        val_est,
+                        terminated=info["terminated"],
+                        was_arrived_dict=info.get("was_arrived"),
+                    )
                 elif algo == "ippo":
                     agent.buffer.add(
                         obs,
@@ -474,6 +478,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         done,
                         val_dict,
                         terminated=info["terminated"],
+                        active_mask_dict=info.get("was_arrived"),
                     )
                 elif algo == "cppo":
                     agent.buffer.add(state, act_arr, lp_val, reward, done, val_est, terminated=info["terminated"])
@@ -507,7 +512,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     agent.buffer.compute_returns_and_advantages(gamma=cfg.mappo.gamma, gae_lambda=cfg.mappo.gae_lambda)
                     last_diag = agent.update()
             elif algo == "maddpg":
-                agent.noise_std = max(0.05 * cfg.physics.v_max, agent.noise_std * 0.995)
+                agent.noise_std = max(0.05, agent.noise_std * 0.995)
 
             stage_episodes += 1
 
@@ -526,8 +531,13 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                             stage_episodes = 0
                             print(f"[Curriculum] Ep {ep}: stage {stage_num} validation SR={st_sr:.2f} -> Advancing to Stage {CURRICULUM_STAGES[curr_stage_idx]['stage']} ({CURRICULUM_STAGES[curr_stage_idx]['name']})")
 
-                # Target full-difficulty held-out validation for honest best_model selection
-                val_modes = ["default", "nav_general", "crossing", "unseen"]
+                # Target held-out validation for honest best_model selection
+                if args.preset == "empty":
+                    val_modes = ["obstacle_free"]
+                elif args.curriculum:
+                    val_modes = ["default", "single_obstacle", "nav_general", "unseen"]
+                else:
+                    val_modes = [str(args.scenario_mode)]
                 val_sr, val_ar, val_col, val_r = evaluate_held_out(
                     agent, algo, policy, val_env, args.seed, args.val_episodes, val_modes, curriculum_ratio=1.0
                 )
@@ -632,7 +642,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--policy", choices=["pure", "residual", "astar_residual", "hpa_residual"], default="hpa_residual")
     p.add_argument("--preset", choices=list(ENV_PRESETS.keys()), default="benchmark")
     p.add_argument("--episodes", type=int, default=1000)
-    p.add_argument("--episode_length", type=int, default=100)
+    p.add_argument("--episode_length", type=int, default=160)
     p.add_argument("--rollout_episodes", type=int, default=4)
     p.add_argument("--batch_size", type=int, default=128)
     p.add_argument("--hidden_dim", type=int, default=128)
@@ -649,7 +659,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--voxel_res", type=float, default=5.0)
     p.add_argument("--sensing_radius", type=float, default=25.0)
     p.add_argument("--residual_weight", type=float, default=1.0)
-    p.add_argument("--residual_max_ratio", type=float, default=0.3)
+    p.add_argument("--residual_max_ratio", type=float, default=0.35)
+    p.add_argument("--reward_profile", choices=["minimal", "shaped"], default="minimal")
     p.add_argument("--reward_mode", choices=["route_independent", "corridor_ablation"], default="route_independent")
     p.add_argument("--normalize_values", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--curriculum", action=argparse.BooleanOptionalAction, default=True)

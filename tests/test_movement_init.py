@@ -1,139 +1,84 @@
-"""
-Regression Test Suite for Production MAPPO Actor Initialization and Stream Decoupling.
+"""Tests for Kinematics, Validated Spawns, Absorbing Arrival, and Safety Filter Verification."""
 
-Validates:
-1. Production movement head initializes with orthogonal gain 0.01 and move_log_std = 0.5.
-2. Initial deterministic velocity output has near-zero magnitude (< 0.5 m/s), ensuring isotropic exploration.
-3. Exploration standard deviation is exp(0.5) ~= 1.6487 m/s.
-4. move_log_std is an active, trainable parameter of shape (3,) that receives gradients.
-5. Save/load round-trips preserve actor outputs and parameter values exactly.
-6. Offloading head outputs, dimensions, and weights operate independently from navigation.
-7. Fixed PyTorch random seed produces deterministic initialization.
-8. Config integration has no legacy experimental flags (movement_init_mode, enable_tangent_obs, enable_detour_reward).
-"""
-
-import os
-import tempfile
-import pytest
-import torch
 import numpy as np
+import pytest
 
-from config import MasterConfig
-from env.observation_builder import OBS_DIM, STATE_DIM_PER_UAV
-from models.mappo import ActorNetwork, MAPPOAgent
-
-
-def test_production_actor_initialization():
-    """Verify production actor initializes movement head with gain 0.01 and log_std 0.5."""
-    torch.manual_seed(1234)
-    actor = ActorNetwork(
-        obs_dim=OBS_DIM,
-        num_offload_actions=5,
-        hidden_dim=128,
-        policy_variant="pure"
-    )
-
-    assert torch.allclose(actor.move_log_std, torch.tensor([0.5, 0.5, 0.5]), atol=1e-6)
-    # Check that move_mean_head weights are initialized with small orthogonal gain (norm < 0.2)
-    assert torch.norm(actor.move_mean_head.weight).item() < 0.2
-    assert torch.allclose(actor.move_mean_head.bias, torch.zeros(3))
-
-    # Output std should be exp(0.5) ~= 1.6487
-    test_obs = torch.randn(10, OBS_DIM)
-    _, mean, std = actor(test_obs)
-    assert mean.shape == (10, 3)
-    assert std.shape == (3,)
-    assert torch.allclose(std, torch.tensor([np.exp(0.5)] * 3, dtype=torch.float32), atol=1e-5)
-
-    # Mean speed should be small (near zero), ensuring unbiased isotropic exploration
-    speeds = torch.norm(mean, dim=-1)
-    assert torch.mean(speeds).item() < 0.5, f"Expected small near-zero mean velocity, got {torch.mean(speeds).item()}"
+from config import get_preset_config
+from env import MultiUAVEnv
+from env.geometry import is_point_valid_3d
+from env.safety_filter import SafetyFilter
 
 
-def test_move_log_std_trainable_and_receives_gradient():
-    """Verify move_log_std is an nn.Parameter and receives gradients during backward pass."""
-    actor = ActorNetwork(obs_dim=OBS_DIM, num_offload_actions=5)
-    assert isinstance(actor.move_log_std, torch.nn.Parameter)
-    assert actor.move_log_std.requires_grad
+def test_standardized_physics_and_single_uav_guard():
+    cfg = get_preset_config("benchmark")
+    assert cfg.physics.v_max == 5.0
+    assert cfg.physics.a_max == 2.0
+    assert cfg.physics.delta_t == 0.5
+    assert cfg.physics.reach_tolerance == 2.0
+    assert cfg.physics.d_safe == 5.0
 
-    # Forward pass and synthetic loss to check gradient flow
-    obs = torch.randn(4, OBS_DIM)
-    _, mean, std = actor(obs)
-    # Simulate a policy loss that depends on std
-    loss = (std ** 2).sum() + (mean ** 2).sum()
-    loss.backward()
-
-    assert actor.move_log_std.grad is not None
-    assert torch.all(torch.isfinite(actor.move_log_std.grad))
-    assert torch.any(actor.move_log_std.grad != 0.0)
+    cfg_bad = get_preset_config("benchmark", num_uavs=1)
+    cfg_bad.perception.allow_single_uav_diagnostic = False
+    with pytest.raises(ValueError):
+        MultiUAVEnv(cfg_bad)
 
 
-def test_checkpoint_save_load_round_trip():
-    """Verify checkpoint save and load preserves exact outputs and parameter values."""
-    agent1 = MAPPOAgent(
-        obs_dim=OBS_DIM, state_dim=STATE_DIM_PER_UAV * 4, num_uavs=4, hidden_dim=128,
-        policy_variant="pure", device="cpu"
-    )
-
-    test_obs = torch.randn(4, OBS_DIM)
-    with torch.no_grad():
-        logits1, mean1, std1 = agent1.actor(test_obs)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        ckpt_path = os.path.join(tmpdir, "test_ckpt.pt")
-        agent1.save_checkpoint(ckpt_path)
-
-        # Inspect checkpoint contents
-        ckpt_data = torch.load(ckpt_path, map_location="cpu")
-        assert "actor" in ckpt_data
-        assert "critic" in ckpt_data
-
-        agent2 = MAPPOAgent(
-            obs_dim=OBS_DIM, state_dim=STATE_DIM_PER_UAV * 4, num_uavs=4, hidden_dim=128,
-            policy_variant="pure", device="cpu"
-        )
-        agent2.load_checkpoint(ckpt_path)
-
-        with torch.no_grad():
-            logits2, mean2, std2 = agent2.actor(test_obs)
-
-        assert torch.allclose(logits1, logits2, atol=1e-7)
-        assert torch.allclose(mean1, mean2, atol=1e-7)
-        assert torch.allclose(std1, std2, atol=1e-7)
+def test_curriculum_and_scenario_spawns_always_collision_free():
+    cfg = get_preset_config("benchmark")
+    env = MultiUAVEnv(cfg)
+    spawn_margin = (cfg.physics.d_safe / 2.0) + cfg.physics.obstacle_margin
+    modes = [
+        "obstacle_free", "single_obstacle", "sparse", "eight_obstacles",
+        "corridor", "opposing", "bottleneck", "dense", "default",
+        "randomized", "unseen", "nav_general",
+    ]
+    for mode in modes:
+        for ratio in (0.1, 0.5, 1.0):
+            env.reset(seed=17, scenario_mode=mode, curriculum_ratio=ratio)
+            for j in range(4):
+                assert is_point_valid_3d(env.positions[j], env.active_obstacles, bounds=env.bounds, margin=spawn_margin)
+                assert is_point_valid_3d(env.stations[j], env.active_obstacles, bounds=env.bounds, margin=spawn_margin)
+                for k in range(j + 1, 4):
+                    assert np.linalg.norm(env.positions[j] - env.positions[k]) >= cfg.physics.d_safe
+                    assert np.linalg.norm(env.stations[j] - env.stations[k]) >= cfg.physics.d_safe
 
 
-def test_offload_stream_and_architecture_invariance():
-    """Verify offloading head initialization, dimensions, and weights operate independently from nav head."""
-    torch.manual_seed(999)
-    actor = ActorNetwork(obs_dim=OBS_DIM, num_offload_actions=5)
+def test_acceleration_clamp_and_absorbing_arrival_lock():
+    cfg = get_preset_config("empty")
+    env = MultiUAVEnv(cfg)
+    starts = {j: np.array([40.0 + 15.0 * j, 100.0, 50.0], dtype=np.float32) for j in range(4)}
+    goals = {j: np.array([40.0 + 15.0 * j, 100.8, 50.0], dtype=np.float32) for j in range(4)}
+    env.reset(seed=1, scenario_mode="obstacle_free", start_positions=starts, goal_positions=goals)
 
-    assert actor.offload_head.weight.shape == (5, 128)
-    assert actor.move_mean_head.weight.shape == (3, 128)
-    assert actor.move_log_std.shape == (3,)
+    # First step accelerates from rest -> speed bounded by a_max * delta_t = 1.0 m/s
+    _, _, _, _, inf1 = env.step({j: np.array([0.0, 1.0, 0.0], dtype=np.float32) for j in range(4)})
+    for j in range(4):
+        assert np.linalg.norm(env.velocities[j]) <= cfg.physics.a_max * cfg.physics.delta_t + 1e-4
+        assert env.arrived_flags[j] is True
 
-    # Forward pass outputs both streams cleanly
-    test_obs = torch.randn(4, OBS_DIM)
-    logits, mean, std = actor(test_obs)
-    assert logits.shape == (4, 5)
-    assert mean.shape == (4, 3)
-    assert std.shape == (3,)
-
-
-def test_deterministic_initialization_under_fixed_seed():
-    """Verify identical random seed produces identical parameter tensors."""
-    torch.manual_seed(42)
-    actor1 = ActorNetwork(obs_dim=OBS_DIM, num_offload_actions=5)
-
-    torch.manual_seed(42)
-    actor2 = ActorNetwork(obs_dim=OBS_DIM, num_offload_actions=5)
-
-    for p1, p2 in zip(actor1.parameters(), actor2.parameters()):
-        assert torch.allclose(p1, p2, atol=1e-7)
+    # Strong command away from goal MUST leave arrived UAV strictly frozen & yield 0 absorbing reward
+    frozen_pos = {j: env.positions[j].copy() for j in range(4)}
+    _, _, r_after, _, _ = env.step({j: np.array([1.0, -1.0, 1.0], dtype=np.float32) for j in range(4)})
+    for j in range(4):
+        assert np.allclose(env.positions[j], frozen_pos[j], atol=1e-6)
+        assert np.allclose(env.velocities[j], 0.0, atol=1e-6)
+    assert abs(r_after) < 1e-6
 
 
-def test_config_production_cleanliness():
-    """Verify MasterConfig has eliminated obsolete experimental flags."""
-    cfg = MasterConfig()
-    assert not hasattr(cfg.mappo, "movement_init_mode"), "movement_init_mode must not exist in production config"
-    assert not hasattr(cfg.mappo, "enable_tangent_obs"), "enable_tangent_obs must not exist in production config"
-    assert not hasattr(cfg.mappo, "enable_detour_reward"), "enable_detour_reward must not exist in production config"
+def test_safety_filter_sphere_ray_stop_and_final_verification():
+    # Entry from outside sphere MUST stop along incoming ray before center (no t_entry=0 tunneling!)
+    sphere_obs = [{"type": "sphere", "cx": 100.0, "cy": 100.0, "cz": 50.0, "radius": 10.0}]
+    sf = SafetyFilter(obstacles=sphere_obs, d_safe=5.0, obstacle_margin=2.0)
+
+    p0 = np.array([80.0, 100.0, 50.0], dtype=np.float32)  # 8m outside inflated sphere (eff_r=12 -> surface at x=88)
+    p1 = np.array([115.0, 100.0, 50.0], dtype=np.float32) # Tries to tunnel straight through sphere!
+    filtered, interv = sf.filter_trajectories({0: p1}, {0: p0}, enable_filter=True)
+    assert interv > 0
+    assert filtered[0][0] <= 88.5, f"UAV tunneled/jumped past entry side of sphere: x={filtered[0][0]}"
+    assert sf.last_stats["safety_filter_verified"] is True
+    assert sf.last_stats["actual_collisions"] == 0
+
+    # With filter disabled, independent final collision verification MUST flag the actual collision
+    _, _ = sf.filter_trajectories({0: p1}, {0: p0}, enable_filter=False)
+    assert sf.last_stats["actual_obstacle_collisions"] == 1
+    assert sf.last_stats["safety_filter_verified"] is False

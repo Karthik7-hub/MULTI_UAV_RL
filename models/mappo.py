@@ -101,7 +101,7 @@ class ActorNetwork(nn.Module):
         self.v_max = float(v_max)
         self.delta_t = float(delta_t)
         self.policy_variant = str(policy_variant)
-        self.action_scale = float(action_scale if action_scale is not None else (self.v_max * self.delta_t))
+        self.action_scale = float(action_scale if action_scale is not None else 1.0)
 
         self.move_backbone = nn.Sequential(
             nn.Linear(self.obs_dim, self.hidden_dim),
@@ -188,6 +188,7 @@ class RolloutBuffer:
         self.rewards: List[float] = []
         self.dones: List[float] = []
         self.values: List[float] = []
+        self.active_masks: List[np.ndarray] = []
         self.episode_ends: List[bool] = []
         self.terminateds: List[bool] = []
         self.boundary_next_vals: List[float] = []
@@ -208,10 +209,15 @@ class RolloutBuffer:
         value: float,
         terminated: Optional[bool] = None,
         next_value: float = 0.0,
+        was_arrived_dict: Optional[Dict[int, bool]] = None,
     ) -> None:
         obs_arr = np.stack([np.asarray(obs_dict[j], dtype=np.float32) for j in range(self.num_uavs)], axis=0)
         act_arr = np.stack([np.asarray(actions_dict[j], dtype=np.float32) for j in range(self.num_uavs)], axis=0)
         lp_arr = np.array([float(log_probs_dict[j]) for j in range(self.num_uavs)], dtype=np.float32)
+        if was_arrived_dict is not None:
+            mask_arr = np.array([0.0 if bool(was_arrived_dict.get(j, False)) else 1.0 for j in range(self.num_uavs)], dtype=np.float32)
+        else:
+            mask_arr = np.ones((self.num_uavs,), dtype=np.float32)
 
         is_end = bool(done)
         is_term = bool(done) if terminated is None else bool(terminated)
@@ -224,6 +230,7 @@ class RolloutBuffer:
         self.rewards.append(float(reward))
         self.dones.append(1.0 if done else 0.0)
         self.values.append(float(value))
+        self.active_masks.append(mask_arr)
         self.episode_ends.append(is_end)
         self.terminateds.append(is_term)
         self.boundary_next_vals.append(b_next)
@@ -402,6 +409,11 @@ class MAPPOAgent:
         states_t = torch.tensor(np.asarray(buf.states, dtype=np.float32), device=self.device)
         acts_t = torch.tensor(np.asarray(buf.actions, dtype=np.float32), device=self.device)
         old_lp_t = torch.tensor(np.asarray(buf.log_probs, dtype=np.float32), device=self.device)
+        mask_t = (
+            torch.tensor(np.asarray(buf.active_masks, dtype=np.float32), device=self.device)
+            if buf.active_masks
+            else torch.ones((T, self.num_uavs), dtype=torch.float32, device=self.device)
+        )
 
         adv_np = np.asarray(buf.advantages, dtype=np.float32)
         ret_np = np.asarray(buf.returns, dtype=np.float32)
@@ -445,6 +457,8 @@ class MAPPOAgent:
                 mb_obs = obs_t[idx_t].reshape(-1, self.obs_dim)
                 mb_acts = acts_t[idx_t].reshape(-1, 3)
                 mb_old_lp = old_lp_t[idx_t].reshape(-1)
+                mb_mask = mask_t[idx_t].reshape(-1)
+                m_sum = mb_mask.sum().clamp_min(1.0)
                 mb_adv = adv_t[idx_t].unsqueeze(1).expand(-1, self.num_uavs).reshape(-1)
 
                 new_lp, ent = self.actor.evaluate_actions(mb_obs, mb_acts)
@@ -452,13 +466,13 @@ class MAPPOAgent:
                 ratio = torch.exp(log_ratio)
 
                 with torch.no_grad():
-                    approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
-                    clip_frac = float(((ratio - 1.0).abs() > self.clip_epsilon).float().mean().item())
+                    approx_kl = float((((ratio - 1.0) - log_ratio) * mb_mask).sum().item() / m_sum.item())
+                    clip_frac = float((((ratio - 1.0).abs() > self.clip_epsilon).float() * mb_mask).sum().item() / m_sum.item())
 
                 surr1 = ratio * mb_adv
                 surr2 = torch.clamp(ratio, 1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon) * mb_adv
-                policy_loss = -torch.min(surr1, surr2).mean()
-                entropy_mean = ent.mean()
+                policy_loss = -(torch.min(surr1, surr2) * mb_mask).sum() / m_sum
+                entropy_mean = (ent * mb_mask).sum() / m_sum
                 total_actor_loss = policy_loss - self.entropy_coef * entropy_mean
 
                 self.actor_opt.zero_grad()

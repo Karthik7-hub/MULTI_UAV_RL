@@ -27,6 +27,7 @@ from config import ENV_PRESETS, MasterConfig, get_preset_config
 from env import AStarGuidedEnv, MultiUAVEnv
 from models import (
     AStarBaseline,
+    AStarORCABaseline,
     CPPOAgent,
     HPABaseline,
     HybridAStarMAPPONavigator,
@@ -40,9 +41,19 @@ from models import (
 from utils.device import set_global_seeds
 
 
+PRIMARY_BENCHMARK_METHODS = [
+    "astar",
+    "hpa",
+    "astar_orca",
+    "ippo",
+    "mappo_pure",
+    "hpa_mappo",
+]
+
 ALL_BENCHMARK_METHODS = [
     "astar",
     "hpa",
+    "astar_orca",
     "rrt_star",
     "sapf",
     "mappo_pure",
@@ -56,6 +67,7 @@ ALL_BENCHMARK_METHODS = [
 METHOD_DISPLAY = {
     "astar": "Flat 3D A* + Pure Pursuit",
     "hpa": "Portal 3D HPA* + Pure Pursuit",
+    "astar_orca": "3D A* + ORCA (Cooperative)",
     "rrt_star": "3D RRT* + Pure Pursuit",
     "sapf": "3D SAPF (APF)",
     "mappo_pure": "Pure MAPPO (CTDE)",
@@ -169,7 +181,7 @@ def _load_or_init_agent(
             v_max=cfg.physics.v_max,
             delta_t=cfg.physics.delta_t,
             policy_variant=variant,
-            action_scale=cfg.perception.residual_max_ratio * cfg.physics.v_max * cfg.physics.delta_t,
+            action_scale=cfg.perception.residual_max_ratio,
             has_path_context=True,
             device=device,
         )
@@ -225,6 +237,8 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
             agent_or_base = AStarBaseline(env, planner_type="astar")
         elif method == "hpa":
             agent_or_base = HPABaseline(env)
+        elif method == "astar_orca":
+            agent_or_base = AStarORCABaseline(env)
         elif method == "rrt_star":
             agent_or_base = RRTStarBaseline(env)
         elif method == "sapf":
@@ -240,7 +254,7 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
         for ep_idx, ep_seed in enumerate(test_seeds):
             t_reset0 = time.perf_counter()
             obs, state = env.reset(seed=ep_seed, scenario_mode=args.scenario_mode)
-            if method in ("astar", "hpa", "rrt_star", "sapf"):
+            if method in ("astar", "hpa", "astar_orca", "rrt_star", "sapf"):
                 agent_or_base.reset()
             reset_ms = (time.perf_counter() - t_reset0) * 1000.0
 
@@ -272,7 +286,7 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
 
             for step_idx in range(env.episode_length):
                 t_inf0 = time.perf_counter()
-                if method in ("astar", "hpa", "rrt_star", "sapf"):
+                if method in ("astar", "hpa", "astar_orca", "rrt_star", "sapf"):
                     actions = agent_or_base.select_actions(obs)
                 elif method == "cppo":
                     actions, _, _ = agent_or_base.select_actions(state, deterministic=True)
@@ -318,7 +332,7 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
                 fine_exp = int(sum(env.fine_expansions.values()))
                 replan_cnt = int(sum(env.replanning_counts.values()))
                 fb_rate = 100.0 if any(env.planning_fallbacks.values()) else 0.0
-            elif method in ("astar", "hpa"):
+            elif method in ("astar", "hpa", "astar_orca"):
                 plan_ms = float(sum(agent_or_base.planning_times_ms.values()))
                 planned_len = float(sum(agent_or_base.planned_path_lengths.values()))
                 abs_exp = int(sum(agent_or_base.abstract_expansions.values()))
@@ -483,11 +497,11 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Fair Navigation-Only Multi-UAV Benchmark Evaluator")
-    p.add_argument("--methods", nargs="+", choices=ALL_BENCHMARK_METHODS, default=ALL_BENCHMARK_METHODS)
+    p.add_argument("--methods", nargs="+", choices=ALL_BENCHMARK_METHODS, default=PRIMARY_BENCHMARK_METHODS)
     p.add_argument("--preset", choices=list(ENV_PRESETS.keys()), default="benchmark")
     p.add_argument("--scenario_mode", type=str, default="default")
     p.add_argument("--num_episodes", type=int, default=10)
-    p.add_argument("--episode_length", type=int, default=100)
+    p.add_argument("--episode_length", type=int, default=160)
     p.add_argument("--base_seed", type=int, default=90000)
     p.add_argument("--num_uavs", type=int, default=4)
     p.add_argument("--allow_single_uav_diagnostic", action="store_true")
@@ -495,7 +509,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--voxel_res", type=float, default=5.0)
     p.add_argument("--sensing_radius", type=float, default=25.0)
     p.add_argument("--residual_weight", type=float, default=1.0)
-    p.add_argument("--residual_max_ratio", type=float, default=0.3)
+    p.add_argument("--residual_max_ratio", type=float, default=0.35)
     p.add_argument("--hidden_dim", type=int, default=128)
     p.add_argument("--critic_hidden_dim", type=int, default=128)
     p.add_argument("--save_traj_episodes", type=int, default=2)

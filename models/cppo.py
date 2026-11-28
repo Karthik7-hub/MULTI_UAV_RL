@@ -34,7 +34,7 @@ class CPPOActor(nn.Module):
         self.state_dim = int(state_dim)
         self.num_uavs = int(num_uavs)
         self.hidden_dim = int(hidden_dim)
-        self.action_scale = float(action_scale if action_scale is not None else (float(v_max) * float(delta_t)))
+        self.action_scale = float(action_scale if action_scale is not None else 1.0)
 
         self.backbone = nn.Sequential(
             nn.Linear(self.state_dim, self.hidden_dim),

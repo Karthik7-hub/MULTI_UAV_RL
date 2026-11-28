@@ -66,7 +66,7 @@ def run_experiments(args: argparse.Namespace) -> str:
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Multi-Scenario Navigation Experiments")
     p.add_argument("--presets", nargs="+", choices=list(ENV_PRESETS.keys()), default=DEFAULT_PRESETS)
-    p.add_argument("--methods", nargs="+", default=["astar", "hpa", "rrt_star", "sapf"])
+    p.add_argument("--methods", nargs="+", default=["astar", "hpa", "astar_orca"])
     p.add_argument("--scenario_mode", type=str, default="default")
     p.add_argument("--num_episodes", type=int, default=4)
     p.add_argument("--base_seed", type=int, default=90000)

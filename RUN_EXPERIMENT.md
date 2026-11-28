@@ -1,283 +1,83 @@
-# 🚀 Complete Multi-UAV Research Pipeline Guide
-### Cross-Platform Execution for macOS, Windows, and Linux (All MARL Models)
+# Multi-UAV Navigation Experiment Runner Guide
 
-This guide provides clean, copy-paste terminal commands to train **ALL MARL models and baselines**, evaluate across 5 held-out test seeds, generate wide-format publication curves (displaying all models), and sync tables and figures across **macOS**, **Windows**, and **Linux**.
-
----
-
-## Table of Contents
-1. [🍏 macOS (Apple Silicon M1–M5 & Intel)](#-option-a-macos-apple-silicon-m1m5--intel)
-2. [🪟 Windows (PowerShell)](#-option-b-windows-powershell)
-3. [🐧 Linux (Ubuntu / Debian / Remote Cloud / Headless Server)](#-option-c-linux-ubuntu--debian--headless-server)
-4. [🔍 Step-by-Step Reference for All Models](#-step-by-step-reference-for-all-models)
-5. [✅ Verification & Sanity Check](#-verification--sanity-check)
+All experiments operate exclusively in the **navigation-only** architecture (`results/nav_only/...`) so legacy MEC outputs in `results/` remain untouched for archival auditing.
 
 ---
 
-## 🍏 Option A: macOS (Apple Silicon M1–M5 & Intel)
-
-### One-Shot Copy & Paste (Terminal)
-Open **Terminal**, navigate to the project directory, and paste this block. It uses `caffeinate` to keep your Mac awake during training:
+## 1. Environment Check
 
 ```bash
-cd ~/research_v2
-
-caffeinate -dimsu bash -c '
-set -e
-
-echo "=== [0/8] Setting up Python Virtual Environment ==="
-if [ ! -d ".venv" ]; then
-    python3 -m venv .venv
-fi
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
-
-echo "=== [1/8] Training Pure MAPPO (1000 Episodes, Seed 42) ==="
-python train.py --model mappo --variant pure --episodes 1000 --seed 42 --device auto
-
-echo "=== [2/8] Training Residual MAPPO (1000 Episodes, Seed 42) ==="
-python train.py --model mappo --variant residual --episodes 1000 --seed 42 --device auto
-
-echo "=== [3/8] Training IPPO Pure (1000 Episodes, Seed 42) ==="
-python train.py --model ippo --variant pure --episodes 1000 --seed 42 --device auto
-
-echo "=== [4/8] Training Residual IPPO (1000 Episodes, Seed 42) ==="
-python train.py --model ippo --variant residual --episodes 1000 --seed 42 --device auto
-
-echo "=== [5/8] Training MADDPG Pure (1000 Episodes, Seed 42) ==="
-python train.py --model maddpg --variant pure --episodes 1000 --seed 42 --device auto
-
-echo "=== [6/8] Training Residual MADDPG (1000 Episodes, Seed 42) ==="
-python train.py --model maddpg --variant residual --episodes 1000 --seed 42 --device auto
-
-echo "=== [7/8] Training CPPO Centralized (1000 Episodes, Seed 42) ==="
-python train.py --model cppo --episodes 1000 --seed 42 --device auto
-
-echo "=== [8/8] Evaluating ALL 12 Algorithms Across 5 Held-Out Seeds (101-105) ==="
-python evaluate.py --num_seeds 5 --strict_ckpts --device auto
-
-echo "=== Generating All-Model Publication Plots & Wide Curves (300 DPI) ==="
-python generate_publication_plots.py --res_dir results --fig_dir results/publication_figures_v3 --dpi 300
-
-echo "=== Syncing Results to research_paper/ Directory ==="
-mkdir -p research_paper/tables research_paper/figures
-cp results/*.csv research_paper/tables/
-cp results/publication_figures_v3/*.png research_paper/figures/
-
-python -c "
-import re
-tex_path = \"research_paper/manuscript/research_paper.tex\"
-with open(tex_path, \"r\") as f:
-    c = f.read()
-c = c.replace(\"% \\\\includegraphics\", \"\\\\includegraphics\")
-c = re.sub(r\"\\\\fbox\\{\\\\parbox\\{.*?\\}\\}\", \"\", c, flags=re.DOTALL)
-with open(tex_path, \"w\") as f:
-    f.write(c)
-print(\"  [DONE] Enabled figures in research_paper.tex\")
-"
-
-echo "=========================================================="
-echo " [SUCCESS] Pipeline complete on macOS!"
-echo " Checkpoints: results/checkpoints/"
-echo " Tables:      research_paper/tables/"
-echo " Figures:     research_paper/figures/"
-echo "=========================================================="
-'
+python main.py info
+pytest -v
 ```
 
 ---
 
-## 🪟 Option B: Windows (PowerShell)
+## 2. Progressive Verification Ladder (Recommended Before Large Runs)
 
-### One-Shot Copy & Paste (PowerShell)
-Open **PowerShell**, navigate to the project directory, and paste this block:
+Verify basic learning convergence on empty / simple worlds before training full-curriculum models:
 
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-Set-Location "C:\Users\vkart\Music\WORK\SEM\SEM_7\Minor_project\research_project\research_v2"
+```bash
+# Step A: 1-UAV Empty Airspace Sanity Check (~25s CPU)
+python train.py --algo mappo --policy pure --preset empty --num_uavs 1 --allow_single_uav_diagnostic --episodes 100 --actor_lr 5e-4 --no-curriculum --scenario_mode obstacle_free --reward_profile minimal --seed 42 --output_dir results/nav_only_diag
 
-Write-Host "=== [0/8] Setting up Virtual Environment ===" -ForegroundColor Cyan
-if (-not (Test-Path ".venv")) {
-    python -m venv .venv
-}
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+# Step B: 4-UAV Empty Multi-Agent Sanity Check (~80s CPU)
+python train.py --algo mappo --policy pure --preset empty --num_uavs 4 --episodes 120 --actor_lr 5e-4 --no-curriculum --scenario_mode obstacle_free --reward_profile minimal --seed 42 --output_dir results/nav_only_diag
 
-Write-Host "=== [1/8] Training Pure MAPPO (1000 episodes, Seed 42) ===" -ForegroundColor Cyan
-python train.py --model mappo --variant pure --episodes 1000 --seed 42 --device auto
-
-Write-Host "=== [2/8] Training Residual MAPPO (1000 episodes, Seed 42) ===" -ForegroundColor Cyan
-python train.py --model mappo --variant residual --episodes 1000 --seed 42 --device auto
-
-Write-Host "=== [3/8] Training IPPO Pure (1000 episodes, Seed 42) ===" -ForegroundColor Cyan
-python train.py --model ippo --variant pure --episodes 1000 --seed 42 --device auto
-
-Write-Host "=== [4/8] Training Residual IPPO (1000 episodes, Seed 42) ===" -ForegroundColor Cyan
-python train.py --model ippo --variant residual --episodes 1000 --seed 42 --device auto
-
-Write-Host "=== [5/8] Training MADDPG Pure (1000 episodes, Seed 42) ===" -ForegroundColor Cyan
-python train.py --model maddpg --variant pure --episodes 1000 --seed 42 --device auto
-
-Write-Host "=== [6/8] Training Residual MADDPG (1000 episodes, Seed 42) ===" -ForegroundColor Cyan
-python train.py --model maddpg --variant residual --episodes 1000 --seed 42 --device auto
-
-Write-Host "=== [7/8] Training CPPO Centralized (1000 episodes, Seed 42) ===" -ForegroundColor Cyan
-python train.py --model cppo --episodes 1000 --seed 42 --device auto
-
-Write-Host "=== [8/8] Evaluating ALL 12 Algorithms Across 5 Held-Out Seeds (101-105) ===" -ForegroundColor Cyan
-python evaluate.py --num_seeds 5 --strict_ckpts --device auto
-
-Write-Host "=== Generating All-Model Publication Plots & Wide Curves (300 DPI) ===" -ForegroundColor Cyan
-python generate_publication_plots.py --res_dir results --fig_dir results/publication_figures_v3 --dpi 300
-
-Write-Host "=== Syncing Results to research_paper/ ===" -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path "research_paper\tables", "research_paper\figures" | Out-Null
-Copy-Item "results\*.csv" -Destination "research_paper\tables\" -Force
-Copy-Item "results\publication_figures_v3\*.png" -Destination "research_paper\figures\" -Force
-
-python -c "
-import re
-tex_path = 'research_paper/manuscript/research_paper.tex'
-with open(tex_path, 'r', encoding='utf-8') as f:
-    c = f.read()
-c = c.replace('% \\includegraphics', '\\includegraphics')
-c = re.sub(r'\\fbox\{\\parbox\{.*?\}\}', '', c, flags=re.DOTALL)
-with open(tex_path, 'w', encoding='utf-8') as f:
-    f.write(c)
-print('  [DONE] Enabled figures in research_paper.tex')
-"
-
-Write-Host "==========================================================" -ForegroundColor Green
-Write-Host " [SUCCESS] Pipeline complete on Windows!" -ForegroundColor Green
-Write-Host " Checkpoints: results\checkpoints\" -ForegroundColor Green
-Write-Host " Tables:      research_paper\tables\" -ForegroundColor Green
-Write-Host " Figures:     research_paper\figures\" -ForegroundColor Green
-Write-Host "==========================================================" -ForegroundColor Green
+# Step C: 4-UAV IPPO Sanity Check
+python train.py --algo ippo --policy pure --preset empty --num_uavs 4 --episodes 120 --actor_lr 5e-4 --no-curriculum --scenario_mode obstacle_free --reward_profile minimal --seed 42 --output_dir results/nav_only_diag
 ```
 
 ---
 
-## 🐧 Option C: Linux (Ubuntu / Debian / Headless Server)
+## 3. Multi-Budget Curriculum Training Commands (`100` to `20000` Episodes)
 
-### One-Shot Copy & Paste (Bash / `tmux`)
+- `--curriculum` runs the 6-stage obstacle & encounter ladder (`obstacle_free` -> `single_obstacle` -> `four_obstacles` -> `corridor/opposing/bottleneck` -> `eight_obstacles` -> `twenty_and_unseen`) gated by validation success rates.
+- Start with `--reward_profile minimal`; optionally switch to `--reward_profile shaped` for multi-objective proximity, intervention, smoothness, and propulsion energy penalties.
+
 ```bash
-tmux new -s multi_uav
+# Quick Smoke (10 episodes)
+python train.py --algo mappo --policy hpa_residual --episodes 10 --val_interval 5 --val_episodes 4 --seed 42 --device cpu
 
-cd ~/research_v2
-set -e
+# Standard Run (1,000 episodes)
+python train.py --algo mappo --policy hpa_residual --episodes 1000 --rollout_episodes 4 --batch_size 128 --seed 42 --device auto
+python train.py --algo mappo --policy pure --episodes 1000 --rollout_episodes 4 --batch_size 128 --seed 42 --device auto
+python train.py --algo ippo --policy pure --episodes 1000 --rollout_episodes 4 --batch_size 128 --seed 42 --device auto
 
-echo "=== [0/8] Setting up Virtual Environment ==="
-if [ ! -d ".venv" ]; then
-    python3 -m venv .venv
-fi
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
-
-echo "=== [1/8] Training Pure MAPPO (1000 episodes, Seed 42) ==="
-python train.py --model mappo --variant pure --episodes 1000 --seed 42 --device auto
-
-echo "=== [2/8] Training Residual MAPPO (1000 episodes, Seed 42) ==="
-python train.py --model mappo --variant residual --episodes 1000 --seed 42 --device auto
-
-echo "=== [3/8] Training IPPO Pure (1000 episodes, Seed 42) ==="
-python train.py --model ippo --variant pure --episodes 1000 --seed 42 --device auto
-
-echo "=== [4/8] Training Residual IPPO (1000 episodes, Seed 42) ==="
-python train.py --model ippo --variant residual --episodes 1000 --seed 42 --device auto
-
-echo "=== [5/8] Training MADDPG Pure (1000 episodes, Seed 42) ==="
-python train.py --model maddpg --variant pure --episodes 1000 --seed 42 --device auto
-
-echo "=== [6/8] Training Residual MADDPG (1000 episodes, Seed 42) ==="
-python train.py --model maddpg --variant residual --episodes 1000 --seed 42 --device auto
-
-echo "=== [7/8] Training CPPO Centralized (1000 episodes, Seed 42) ==="
-python train.py --model cppo --episodes 1000 --seed 42 --device auto
-
-echo "=== [8/8] Evaluating ALL 12 Algorithms Across 5 Held-Out Seeds (101-105) ==="
-python evaluate.py --num_seeds 5 --strict_ckpts --device auto
-
-echo "=== Generating All-Model Publication Plots & Wide Curves (300 DPI) ==="
-python generate_publication_plots.py --res_dir results --fig_dir results/publication_figures_v3 --dpi 300
-
-echo "=== Syncing Results to research_paper/ ==="
-mkdir -p research_paper/tables research_paper/figures
-cp results/*.csv research_paper/tables/
-cp results/publication_figures_v3/*.png research_paper/figures/
-
-python -c "
-import re
-tex_path = \"research_paper/manuscript/research_paper.tex\"
-with open(tex_path, \"r\", encoding=\"utf-8\") as f:
-    c = f.read()
-c = c.replace(\"% \\\\includegraphics\", \"\\\\includegraphics\")
-c = re.sub(r\"\\\\fbox\\{\\\\parbox\\{.*?\\}\\}\", \"\", c, flags=re.DOTALL)
-with open(tex_path, \"w\", encoding=\"utf-8\") as f:
-    f.write(c)
-print(\"  [DONE] Enabled figures in research_paper.tex\")
-"
-
-echo "=========================================================="
-echo " [SUCCESS] Pipeline complete on Linux!"
-echo "=========================================================="
+# Extended Multi-Seed Budgets (5,000 / 10,000 / 20,000 episodes — recommended on CUDA GPU)
+python train.py --algo mappo --policy hpa_residual --episodes 5000 --critic_hidden_dim 256 --normalize_values --seed 42 --device auto
+python train.py --algo mappo --policy hpa_residual --episodes 10000 --critic_hidden_dim 256 --normalize_values --seed 42 --device auto
+python train.py --algo mappo --policy hpa_residual --episodes 20000 --critic_hidden_dim 256 --normalize_values --seed 42 --device auto
 ```
 
 ---
 
-## 🔍 Step-by-Step Reference for All Models
+## 4. Fair Benchmark Evaluation & Zero-Residual Ablations
 
-| Model | Variant | Command | Generated Checkpoint & Log |
-|---|---|---|---|
-| **Proposed Pure MAPPO** | Pure | `python train.py --model mappo --variant pure --episodes 1000 --seed 42 --device auto` | `best_mappo_pure_agent.pt`<br>`training_logs_mappo_pure.csv` |
-| **Proposed Residual MAPPO**| Hybrid | `python train.py --model mappo --variant residual --episodes 1000 --seed 42 --device auto` | `best_mappo_residual_agent.pt`<br>`training_logs_mappo_residual.csv` |
-| **Independent PPO (IPPO)** | Pure | `python train.py --model ippo --variant pure --episodes 1000 --seed 42 --device auto` | `best_ippo_pure_agent.pt`<br>`training_logs_ippo_pure.csv` |
-| **Residual IPPO** | Hybrid | `python train.py --model ippo --variant residual --episodes 1000 --seed 42 --device auto` | `best_ippo_residual_agent.pt`<br>`training_logs_ippo_residual.csv` |
-| **Multi-Agent DDPG** | Pure | `python train.py --model maddpg --variant pure --episodes 1000 --seed 42 --device auto` | `best_maddpg_pure_agent.pt`<br>`training_logs_maddpg_pure.csv` |
-| **Residual MADDPG** | Hybrid | `python train.py --model maddpg --variant residual --episodes 1000 --seed 42 --device auto` | `best_maddpg_residual_agent.pt`<br>`training_logs_maddpg_residual.csv` |
-| **Centralized PPO (CPPO)** | CTCE | `python train.py --model cppo --episodes 1000 --seed 42 --device auto` | `best_cppo_agent.pt`<br>`training_logs_cppo.csv` |
-| **Ablation: No Energy** | MAPPO | `python train.py --model ablation --ablation no_energy --episodes 1000 --seed 42 --device auto` | Checkpoint in `results/checkpoints/` |
-| **Ablation: No Safety** | MAPPO | `python train.py --model ablation --ablation no_safety --episodes 1000 --seed 42 --device auto` | Checkpoint in `results/checkpoints/` |
-| **Ablation: Fixed Offload**| MAPPO | `python train.py --model ablation --ablation fixed_offload --episodes 1000 --seed 42 --device auto` | Checkpoint in `results/checkpoints/` |
-| **All-Algorithm Suite** | All | `python train.py --model all --variant pure --episodes 1000 --seed 42 --device auto` | Trains MAPPO, IPPO, MADDPG, CPPO sequentially |
-
----
-
-## 📊 Publication Figures Generated (All Models Displayed)
-
-Running `python generate_publication_plots.py` renders every single model on each wide comparison curve:
-
-1. **`fig_task_completion_rate_wide.png`**: **ALL MODELS** (Pure MAPPO, Residual MAPPO, IPPO, Residual IPPO, MADDPG, Residual MADDPG, CPPO) task completion % vs. episode.
-2. **`fig_episode_return_wide.png`**: **ALL MODELS** cumulative episode return curve with rolling $w=30$ smoothing.
-3. **`fig_fleet_energy_wide.png`**: **ALL MODELS** fleet mechanical & communication energy (kJ).
-4. **`fig_safety_interventions_wide.png`**: **ALL MODELS** continuous safety shield interventions per episode.
-5. **`fig_arrival_rate_wide.png`**: **ALL MODELS** UAV navigation arrival rate %.
-6. **`fig_task_completion_rate_pure_vs_ippo.png`**: Dedicated isolated Pure MAPPO vs. IPPO curve.
-7. **`fig_episode_return_pure_vs_ippo.png`**: Dedicated isolated Pure MAPPO vs. IPPO return curve.
-
----
-
-## ✅ Verification & Sanity Check
+Missing RL checkpoints are rejected by default in `evaluate.py`.
 
 ```bash
-# macOS / Linux
-python -c "
-import os, glob
+# Classical + Cooperative Planners
+python evaluate.py --methods astar hpa astar_orca --preset benchmark --num_episodes 20 --output_dir results/nav_only
 
-print('=== ALL MODEL CHECKPOINTS ===')
-for f in sorted(glob.glob('results/checkpoints/*.pt')):
-    print(f'  {os.path.basename(f)} ({os.path.getsize(f)/1024:.1f} KB)')
+# Controlled Zero-Residual Verification (w_res=0.0 vs w_res=1.0)
+python evaluate.py --methods hpa hpa_mappo --preset benchmark --residual_weight 0.0 --ckpt_hpa_mappo <PATH_TO_BEST_MODEL_PT> --output_dir results/nav_only_ablation0
+python evaluate.py --methods hpa hpa_mappo --preset benchmark --residual_weight 1.0 --ckpt_hpa_mappo <PATH_TO_BEST_MODEL_PT> --output_dir results/nav_only_ablation1
 
-print('\n=== ALL TRAINING LOGS ===')
-for f in sorted(glob.glob('results/training_logs_*.csv')):
-    with open(f) as fp:
-        lines = len(fp.readlines()) - 1
-    print(f'  {os.path.basename(f)}: {lines} episodes')
+# Full 6-Method Fair Comparison
+python evaluate.py --preset benchmark --num_episodes 20 \
+  --ckpt_ippo <IPPO_BEST_PT> \
+  --ckpt_mappo_pure <MAPPO_PURE_BEST_PT> \
+  --ckpt_hpa_mappo <HPA_MAPPO_BEST_PT> \
+  --output_dir results/nav_only
+```
 
-print('\n=== ALL PUBLICATION FIGURES ===')
-for f in sorted(glob.glob('research_paper/figures/*.png')):
-    print(f'  {os.path.basename(f)} ({os.path.getsize(f)/1024:.1f} KB)')
-"
+---
+
+## 5. Multi-Scenario Suite, Plotting & WebGL Simulator
+
+```bash
+python run_navigation_experiments.py --presets benchmark metropolis chokepoint canyon maze spheres --num_episodes 5 --output_dir results/nav_only
+python generate_publication_plots.py --results_dir results/nav_only
+python main.py sim --port 5000
 ```

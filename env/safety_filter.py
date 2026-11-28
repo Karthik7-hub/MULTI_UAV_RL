@@ -1,11 +1,10 @@
 """Analytical Continuous 3D Kinematic Projection Safety Filter.
 
-Provides synchronized continuous swept safety filtering against:
+Provides synchronized continuous swept safety filtering and independent post-filter
+final collision verification against:
 1. Finite-height cylindrical & spherical 3D obstacles (via `env.geometry`)
 2. Continuous relative inter-UAV trajectory separation (`d_safe`)
 3. Airspace geofence bounds containment
-4. Honest post-filter continuous validation tracking `proposed_*` vs `actual_*`
-   obstacle and peer collisions separately.
 """
 
 from typing import Any, Dict, List, Sequence, Tuple
@@ -37,12 +36,12 @@ def compute_min_clearance(
 
 
 class SafetyFilter:
-    """Continuous 3D Kinematic Projection Safety Filter."""
+    """Continuous 3D Kinematic Projection Safety Filter with Post-Filter Verification."""
 
     def __init__(
         self,
         obstacles: Sequence[Any],
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
         bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0),
     ):
@@ -62,6 +61,7 @@ class SafetyFilter:
             "actual_peer_collisions": 0,
             "min_obstacle_clearance": 50.0,
             "min_inter_uav_separation": 100.0,
+            "safety_filter_verified": True,
         }
 
     def check_segment_cylinder_intersection(
@@ -136,13 +136,12 @@ class SafetyFilter:
         obs: NormalizedObstacle,
         t_entry: float,
     ) -> np.ndarray:
-        """Stops or pushes UAV safely outside inflated obstacle surface without teleporting to p1."""
+        """Stops at first intersection ray or pushes outward from p0 without wall tunneling."""
         eff_r = obs.radius + self.obstacle_margin
         if t_entry > 0.0:
             safe_t = max(0.0, t_entry - 0.02)
             p_safe = (p0 + safe_t * (p1 - p0)).astype(np.float32)
         else:
-            # Never copy p1 when starting on/inside obstacle boundary (prevents wall tunneling)
             p_safe = np.copy(p0)
 
         if obs.kind == "sphere":
@@ -154,7 +153,6 @@ class SafetyFilter:
                 p_safe = (center + n_out * (eff_r + 0.05)).astype(np.float32)
             return p_safe
 
-        # Finite cylinder
         c_xy = np.array([obs.cx, obs.cy], dtype=np.float32)
         d_out = p_safe[:2] - c_xy
         dist_out = float(np.linalg.norm(d_out))
@@ -167,13 +165,61 @@ class SafetyFilter:
             p_safe[:2] = c_xy + n_out * (eff_r + 0.05)
         return p_safe
 
+    def verify_final_positions(
+        self,
+        final_positions: Dict[int, np.ndarray],
+        start_positions: Dict[int, np.ndarray],
+    ) -> Dict[str, Any]:
+        """Independent final continuous collision verification across all UAVs and pairs."""
+        uav_ids = sorted(final_positions.keys())
+        obs_cols = 0
+        peer_cols = 0
+        tol_margin = max(0.0, self.obstacle_margin - 1e-2)
+
+        for j in uav_ids:
+            p0 = np.asarray(start_positions[j], dtype=np.float32)
+            pf = np.asarray(final_positions[j], dtype=np.float32)
+            if segment_intersects_any_obstacle_3d(p0, pf, self.norm_obstacles, margin=tol_margin):
+                obs_cols += 1
+
+        min_peer_sep = 100.0
+        for idx_a in range(len(uav_ids)):
+            ja = uav_ids[idx_a]
+            for idx_b in range(idx_a + 1, len(uav_ids)):
+                jb = uav_ids[idx_b]
+                d_ab = float(np.linalg.norm(final_positions[ja] - final_positions[jb]))
+                if d_ab < min_peer_sep:
+                    min_peer_sep = d_ab
+                collides, _ = self._relative_trajectory_collision(
+                    start_positions[ja],
+                    final_positions[ja],
+                    start_positions[jb],
+                    final_positions[jb],
+                    max(0.0, self.d_safe - 1e-2),
+                )
+                if collides:
+                    peer_cols += 1
+
+        min_obs_clear = min(
+            (compute_min_obstacle_clearance_3d(final_positions[j], self.norm_obstacles, margin=0.0, default_if_empty=50.0) for j in uav_ids),
+            default=50.0,
+        )
+        return {
+            "actual_obstacle_collisions": obs_cols,
+            "actual_peer_collisions": peer_cols,
+            "actual_collisions": obs_cols + peer_cols,
+            "min_obstacle_clearance": float(min_obs_clear),
+            "min_inter_uav_separation": float(min_peer_sep),
+            "safety_filter_verified": bool(obs_cols == 0 and peer_cols == 0),
+        }
+
     def filter_trajectories(
         self,
         proposed_positions: Dict[int, np.ndarray],
         current_positions: Dict[int, np.ndarray],
         enable_filter: bool = True,
     ) -> Tuple[Dict[int, np.ndarray], int]:
-        """Filters simultaneous UAV step displacements and records honest collision telemetry."""
+        """Filters simultaneous UAV step displacements and runs independent final verification."""
         uav_ids = sorted(proposed_positions.keys())
         filtered: Dict[int, np.ndarray] = {
             j: np.asarray(proposed_positions[j], dtype=np.float32).copy() for j in uav_ids
@@ -182,7 +228,6 @@ class SafetyFilter:
         proposed_obs_cols = 0
         proposed_peer_cols = 0
 
-        # 0. Count raw proposed obstacle & peer collisions prior to projection
         for j in uav_ids:
             p0 = np.asarray(current_positions[j], dtype=np.float32)
             p1 = np.asarray(proposed_positions[j], dtype=np.float32)
@@ -203,7 +248,6 @@ class SafetyFilter:
                 if collides:
                     proposed_peer_cols += 1
 
-        # 1. Iterative Obstacle Projection (when enabled)
         if enable_filter:
             for _ in range(3):
                 any_obs_interv = False
@@ -228,13 +272,11 @@ class SafetyFilter:
                 if not any_obs_interv:
                     break
 
-            # Clamp within airspace bounds before peer check
             for j in uav_ids:
                 filtered[j][0] = np.clip(filtered[j][0], self.x_min, self.x_max)
                 filtered[j][1] = np.clip(filtered[j][1], self.y_min, self.y_max)
                 filtered[j][2] = np.clip(filtered[j][2], self.z_min, self.z_max)
 
-            # 2. Iterative Inter-UAV Continuous Separation Filtering
             for _ in range(3):
                 any_peer_interv = False
                 for idx_a in range(len(uav_ids)):
@@ -276,55 +318,18 @@ class SafetyFilter:
                 if not any_peer_interv:
                     break
 
-        # 3. Geofence Containment
         for j in uav_ids:
             filtered[j][0] = np.clip(filtered[j][0], self.x_min, self.x_max)
             filtered[j][1] = np.clip(filtered[j][1], self.y_min, self.y_max)
             filtered[j][2] = np.clip(filtered[j][2], self.z_min, self.z_max)
 
-        # 4. Honest post-filter continuous validation
-        actual_obs_cols = 0
-        actual_peer_cols = 0
-        tol_margin = max(0.0, self.obstacle_margin - 1e-2)
-        for j in uav_ids:
-            p0 = np.asarray(current_positions[j], dtype=np.float32)
-            pf = filtered[j]
-            if segment_intersects_any_obstacle_3d(p0, pf, self.norm_obstacles, margin=tol_margin):
-                actual_obs_cols += 1
-
-        min_peer_sep = 100.0
-        for idx_a in range(len(uav_ids)):
-            ja = uav_ids[idx_a]
-            for idx_b in range(idx_a + 1, len(uav_ids)):
-                jb = uav_ids[idx_b]
-                d_ab = float(np.linalg.norm(filtered[ja] - filtered[jb]))
-                if d_ab < min_peer_sep:
-                    min_peer_sep = d_ab
-                collides, _ = self._relative_trajectory_collision(
-                    current_positions[ja],
-                    filtered[ja],
-                    current_positions[jb],
-                    filtered[jb],
-                    max(0.0, self.d_safe - 1e-2),
-                )
-                if collides:
-                    actual_peer_cols += 1
-
-        min_obs_clear = min(
-            (compute_min_obstacle_clearance_3d(filtered[j], self.norm_obstacles, margin=0.0, default_if_empty=50.0) for j in uav_ids),
-            default=50.0,
-        )
-
+        final_check = self.verify_final_positions(filtered, current_positions)
         self.last_stats = {
             "interventions": interventions,
             "proposed_obstacle_collisions": proposed_obs_cols,
             "proposed_peer_collisions": proposed_peer_cols,
             "proposed_collisions": proposed_obs_cols + proposed_peer_cols,
-            "actual_obstacle_collisions": actual_obs_cols,
-            "actual_peer_collisions": actual_peer_cols,
-            "actual_collisions": actual_obs_cols + actual_peer_cols,
-            "min_obstacle_clearance": float(min_obs_clear),
-            "min_inter_uav_separation": float(min_peer_sep),
+            **final_check,
         }
         return filtered, interventions
 

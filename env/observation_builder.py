@@ -46,9 +46,9 @@ class NavigationObservationSpec:
 
     @property
     def base_obs_dim(self) -> int:
-        # pos(3) + vel(3) + goal_rel(3) + goal_dist(1) + arrived(1) + time_rem(1)
-        # + local_obs(5*M) + local_tangent(2) + local_peers(8*(N-1))
-        return 14 + 5 * self.max_sensed_obstacles + 8 * max(0, self.num_uavs - 1)
+        # pos(3) + vel(3) + goal_rel(3) + goal_dir_unit(3) + near_dist(1) + goal_dist(1)
+        # + arrived(1) + time_rem(1) + local_obs(5*M) + local_tangent(2) + local_peers(8*(N-1))
+        return 18 + 5 * self.max_sensed_obstacles + 8 * max(0, self.num_uavs - 1)
 
     @property
     def path_obs_dim(self) -> int:
@@ -63,9 +63,9 @@ class NavigationObservationSpec:
 
     @property
     def per_uav_state_dim(self) -> int:
-        # pos(3) + vel(3) + goal(3) + goal_rel(3) + goal_dist(1)
-        # + arrived(1) + collided(1) + min_clear(1) + nearest_obs_vec(3)
-        base = 19
+        # pos(3) + vel(3) + goal(3) + goal_rel(3) + goal_dir_unit(3) + near_dist(1)
+        # + goal_dist(1) + arrived(1) + collided(1) + min_clear(1) + nearest_obs_vec(3)
+        base = 23
         return base + self.path_obs_dim
 
     @property
@@ -259,8 +259,12 @@ def build_navigation_uav_obs(
 
     pos_norm = (pos - lo) / spans
     vel_norm = vel / max(1e-4, spec.v_max)
-    goal_rel = (goal_pos - pos) / max_span
-    goal_dist = np.array([float(np.linalg.norm(goal_pos - pos)) / max_span], dtype=np.float32)
+    goal_vec = goal_pos - pos
+    d_goal_raw = float(np.linalg.norm(goal_vec))
+    goal_rel = goal_vec / max_span
+    goal_dir_unit = (goal_vec / d_goal_raw) if d_goal_raw > 1e-4 else np.zeros(3, dtype=np.float32)
+    near_dist = np.array([float(min(1.0, d_goal_raw / max(1.0, spec.sensing_radius)))], dtype=np.float32)
+    goal_dist = np.array([d_goal_raw / max_span], dtype=np.float32)
     meta_flags = np.array([1.0 if arrived else 0.0, float(np.clip(remaining_time_frac, 0.0, 1.0))], dtype=np.float32)
 
     # Local 3D obstacles strictly bounded by sensing_radius
@@ -313,7 +317,7 @@ def build_navigation_uav_obs(
             peer_feats.extend([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     peer_arr = np.array(peer_feats, dtype=np.float32)
 
-    chunks = [pos_norm, vel_norm, goal_rel, goal_dist, meta_flags, obs_feat_arr, tangent_feat, peer_arr]
+    chunks = [pos_norm, vel_norm, goal_rel, goal_dir_unit, near_dist, goal_dist, meta_flags, obs_feat_arr, tangent_feat, peer_arr]
 
     if spec.has_path_context:
         wp_offsets = []
@@ -377,8 +381,12 @@ def build_navigation_global_state(
         pos_norm = (pos - lo) / spans
         vel_norm = vel / max(1e-4, spec.v_max)
         goal_norm = (goal - lo) / spans
-        goal_rel = (goal - pos) / max_span
-        goal_dist = np.array([float(np.linalg.norm(goal - pos)) / max_span], dtype=np.float32)
+        goal_vec = goal - pos
+        d_goal_raw = float(np.linalg.norm(goal_vec))
+        goal_rel = goal_vec / max_span
+        goal_dir_unit = (goal_vec / d_goal_raw) if d_goal_raw > 1e-4 else np.zeros(3, dtype=np.float32)
+        near_dist = np.array([float(min(1.0, d_goal_raw / max(1.0, spec.sensing_radius)))], dtype=np.float32)
+        goal_dist = np.array([d_goal_raw / max_span], dtype=np.float32)
         flags = np.array(
             [1.0 if arrived_map.get(j, False) else 0.0, 1.0 if collided_map.get(j, False) else 0.0],
             dtype=np.float32,
@@ -402,7 +410,7 @@ def build_navigation_global_state(
             dtype=np.float32,
         )
 
-        parts.extend([pos_norm, vel_norm, goal_norm, goal_rel, goal_dist, flags, obs_summary])
+        parts.extend([pos_norm, vel_norm, goal_norm, goal_rel, goal_dir_unit, near_dist, goal_dist, flags, obs_summary])
 
         if spec.has_path_context:
             wps = [] if waypoints_map is None else waypoints_map.get(j, [])

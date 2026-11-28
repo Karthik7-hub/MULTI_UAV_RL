@@ -27,6 +27,7 @@ from env import AStarGuidedEnv, MultiUAVEnv
 from env.geometry import compute_min_obstacle_clearance_3d, is_point_valid_3d, normalize_obstacles
 from models import (
     AStarBaseline,
+    AStarORCABaseline,
     CPPOAgent,
     HPABaseline,
     IncompatibleCheckpointError,
@@ -41,12 +42,13 @@ from utils.device import DeviceManager, set_global_seeds
 
 UAV_COLORS = ["#0284c7", "#8b5cf6", "#f59e0b", "#10b981"]
 
-CLASSICAL_PLANNERS = {"hpa", "astar", "rrt_star", "sapf"}
+CLASSICAL_PLANNERS = {"hpa", "astar", "astar_orca", "rrt_star", "sapf"}
 RL_PLANNERS = {"mappo_pure", "ippo", "maddpg", "cppo", "astar_mappo", "hpa_mappo"}
 
 PLANNER_LABELS = {
     "hpa": "Portal 3D HPA* + Pure Pursuit",
     "astar": "Flat 3D A* + Pure Pursuit",
+    "astar_orca": "3D A* + ORCA (Cooperative Classical)",
     "rrt_star": "3D RRT* + Pure Pursuit",
     "sapf": "3D SAPF (Artificial Potential Field)",
     "hpa_mappo": "Portal 3D HPA* + MAPPO Residual",
@@ -339,7 +341,10 @@ class FlightEngine:
         # Instantiate classical policy or strictly validate RL checkpoint
         controller: Any = None
         ckpt_path_used: Optional[str] = None
-        if planner == "rrt_star":
+        if planner == "astar_orca":
+            controller = AStarORCABaseline(env)
+            controller.reset()
+        elif planner == "rrt_star":
             controller = RRTStarBaseline(env)
             controller.reset(seed=seed)
         elif planner == "sapf":
@@ -356,7 +361,7 @@ class FlightEngine:
                 raw_ckpt = DeviceManager.safe_load_checkpoint(ckpt_path, device)
                 h_dim = int(raw_ckpt.get("hidden_dim", 128))
                 ch_dim = int(raw_ckpt.get("critic_hidden_dim", h_dim))
-                act_scale = float(raw_ckpt.get("action_scale", cfg.physics.v_max * cfg.physics.delta_t))
+                act_scale = float(raw_ckpt.get("action_scale", 1.0))
 
                 if planner in ("mappo_pure", "astar_mappo", "hpa_mappo"):
                     variant = {"mappo_pure": "pure", "astar_mappo": "astar_residual", "hpa_mappo": "hpa_residual"}[planner]
@@ -472,7 +477,7 @@ class FlightEngine:
             t_inf0 = time.perf_counter()
             if planner in ("hpa", "astar"):
                 actions = {j: np.zeros(3, dtype=np.float32) for j in range(num_uavs)}
-            elif planner in ("rrt_star", "sapf"):
+            elif planner in ("astar_orca", "rrt_star", "sapf"):
                 actions = controller.select_actions(obs)
             elif planner == "cppo":
                 actions, _, _ = controller.select_actions(state, deterministic=True)
