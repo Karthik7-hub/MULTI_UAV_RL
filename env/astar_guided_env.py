@@ -1,5 +1,6 @@
 """Experimental A* guided MAPPO environment; preserves the original environment."""
 import numpy as np
+from gymnasium import spaces
 from env.multi_uav_env import MultiUAVEnv
 from models.astar import HybridAStarMAPPONavigator
 
@@ -10,6 +11,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         self.residual_weight = residual_weight
         self.obs_dim += 14 + 6 * (self.num_uavs - 1)
         self.state_dim += self.num_uavs * (14 + 6 * (self.num_uavs - 1))
+        self.observation_spaces = {j: spaces.Box(low=-np.inf, high=np.inf, shape=(self.obs_dim,), dtype=np.float32) for j in range(self.num_uavs)}
 
     def reset(self, *args, **kwargs):
         obs, state = super().reset(*args, **kwargs)
@@ -57,7 +59,9 @@ class AStarGuidedEnv(MultiUAVEnv):
             correction = np.asarray(actions[j]["move"],dtype=np.float32)
             norm = np.linalg.norm(correction)
             correction = correction * min(1.0,0.3*limit/max(float(norm),1e-8))
-            move = self.reference[j] + self.residual_weight * correction
+            distance = np.linalg.norm(self.stations[j] - self.positions[j])
+            damping = np.clip((distance-self.cfg.physics.reach_tolerance)/10.0,0,1)
+            move = self.reference[j] + self.residual_weight * damping * correction
             move *= min(1.0,limit/max(float(np.linalg.norm(move)),1e-8))
             if not self.active[j]:
                 move = np.zeros(3,dtype=np.float32)
