@@ -1,0 +1,67 @@
+"""Experimental A* guided MAPPO environment; preserves the original environment."""
+import numpy as np
+from env.multi_uav_env import MultiUAVEnv
+from models.astar import HybridAStarMAPPONavigator
+
+
+class AStarGuidedEnv(MultiUAVEnv):
+    def __init__(self, cfg, residual_weight=1.0):
+        super().__init__(cfg)
+        self.residual_weight = residual_weight
+        self.obs_dim += 14 + 6 * (self.num_uavs - 1)
+        self.state_dim += self.num_uavs * (14 + 6 * (self.num_uavs - 1))
+
+    def reset(self, *args, **kwargs):
+        obs, state = super().reset(*args, **kwargs)
+        self.navigator = HybridAStarMAPPONavigator(self)
+        return self._augment(obs, state)
+
+    def _augment(self, obs, state):
+        self.reference = {}
+        self.active = {}
+        extra = []
+        result = {}
+        dt = self.cfg.physics.delta_t
+        vmax = self.cfg.physics.v_max
+        for j in range(self.num_uavs):
+            p = self.positions[j]
+            tracker = self.navigator.controllers[j]
+            _, vel, idx, status = tracker.step(p, dt)
+            self.reference[j] = vel * dt
+            self.active[j] = status not in ("NO_PATH_FOUND", "GOAL_REACHED")
+            path = tracker.waypoints
+            points = [path[min(idx+k, len(path)-1)] if path else p for k in range(3)]
+            offsets = np.concatenate([(w-p)/200.0 for w in points])
+            deviation = 0.0
+            if len(path) > 1:
+                distances = []
+                for a,b in zip(path,path[1:]):
+                    d = b-a
+                    t = np.clip(np.dot(p-a,d)/max(float(np.dot(d,d)),1e-8),0,1)
+                    distances.append(np.linalg.norm(p-a-t*d))
+                deviation = min(distances)/200.0
+            peers = []
+            for k in range(1,self.num_uavs):
+                peer = (j+k)%self.num_uavs
+                peers.extend((self.positions[peer]-p)/200.0)
+                peers.extend((self.velocities[peer]-self.velocities[j])/vmax)
+            features = np.asarray([*offsets,deviation,idx/max(1,len(path)-1),*(vel/vmax),*peers],dtype=np.float32)
+            extra.append(features)
+            result[j] = np.concatenate([obs[j],features]).astype(np.float32)
+        return result, np.concatenate([state,*extra]).astype(np.float32)
+
+    def step(self, actions):
+        limit = self.cfg.physics.v_max * self.cfg.physics.delta_t
+        applied = {}
+        for j in range(self.num_uavs):
+            correction = np.asarray(actions[j]["move"],dtype=np.float32)
+            norm = np.linalg.norm(correction)
+            correction = correction * min(1.0,0.3*limit/max(float(norm),1e-8))
+            move = self.reference[j] + self.residual_weight * correction
+            move *= min(1.0,limit/max(float(np.linalg.norm(move)),1e-8))
+            if not self.active[j]:
+                move = np.zeros(3,dtype=np.float32)
+            applied[j] = {"move":move,"offload":actions[j]["offload"]}
+        obs,state,reward,done,info = super().step(applied)
+        obs,state = self._augment(obs,state)
+        return obs,state,reward,done,info
