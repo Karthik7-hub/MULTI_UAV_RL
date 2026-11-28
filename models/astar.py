@@ -290,6 +290,12 @@ class AStar3DPlanner:
             return (float(snapped[0]), float(snapped[1]), float(snapped[2]))
 
         s_node = snap_to_grid(start)
+        if not self.is_segment_valid(start, np.asarray(s_node)):
+            candidates = [tuple(np.asarray(s_node)+self.grid_res*np.asarray([a,b,c])) for a in (-1,0,1) for b in (-1,0,1) for c in (-1,0,1)]
+            valid = [n for n in candidates if self.is_segment_valid(start,np.asarray(n))]
+            if not valid:
+                return None, (time.time()-t0)*1000, []
+            s_node = min(valid,key=lambda n: np.linalg.norm(np.asarray(n)-start))
         g_node = snap_to_grid(goal)
 
         # 26-connectivity direction offsets
@@ -357,6 +363,7 @@ class AStar3DPlanner:
         while curr in came_from:
             path.append(np.array(curr, dtype=np.float32))
             curr = came_from[curr]
+        path.append(np.asarray(s_node,dtype=np.float32))
         path.append(start)
         path.reverse()
 
@@ -655,7 +662,8 @@ class HybridAStarMAPPONavigator:
 
     def reset(self):
         self.controllers = {}
-        planner = AStar3DPlanner(
+        from models.hpa import HierarchicalAStar
+        planner = HierarchicalAStar(
             obstacles=self.raw_obs,
             bounds=(
                 self.env.cfg.airspace.x_min, self.env.cfg.airspace.x_max,
@@ -666,10 +674,15 @@ class HybridAStarMAPPONavigator:
             d_safe=self.env.cfg.physics.d_safe,
             obstacle_margin=self.margin
         )
+        self.planner = planner
+        self.region_routes = {}
+        self.planning_fallbacks = {}
         for j in range(self.env.num_uavs):
             start = self.env.positions[j]
             goal = self.env.stations[j]
             wps = planner.plan_path(start, goal)
+            self.region_routes[j] = list(planner.region_route)
+            self.planning_fallbacks[j] = planner.used_fallback
             if not wps or len(wps) < 2:
                 wps = []
             self.controllers[j] = PurePursuit3DController(
