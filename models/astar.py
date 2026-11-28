@@ -320,7 +320,7 @@ class AStar3DPlanner:
 
             # Goal proximity check
             dist_to_g = float(np.linalg.norm(np.array(curr_node) - np.array(g_node)))
-            if dist_to_g <= res * 1.5:
+            if dist_to_g <= res * 1.5 and self.is_segment_valid(np.array(curr_node), goal):
                 reached_node = curr_node
                 break
 
@@ -335,7 +335,7 @@ class AStar3DPlanner:
                     continue
 
                 # Corner-clipping protection: ensure diagonal transitions do not clip obstacle corners
-                if (abs(dx) + abs(dy) + abs(dz) > res) and self.check_segment_obstacle_intersection(curr_arr, neighbor_arr):
+                if not self.is_segment_valid(curr_arr, neighbor_arr):
                     continue
 
                 tentative_g = curr_g + step_cost
@@ -374,6 +374,8 @@ class AStar3DPlanner:
 
         dt = (time.time() - t0) * 1000.0
         self.last_planning_time_ms = dt
+        if not all(self.is_segment_valid(a, b) for a, b in zip(smoothed, smoothed[1:])):
+            return None, dt, explored
         return smoothed, dt, explored
 
     def plan_path_with_time(self, start: np.ndarray, goal: np.ndarray) -> Tuple[Optional[List[np.ndarray]], float]:
@@ -515,6 +517,9 @@ class AStarBaseline:
 
             path = self.cached_paths[j]
             wp_idx = self.current_wp_idx[j]
+            if not path:
+                actions[j] = {'move': np.zeros(3, dtype=np.float32), 'offload': 0}
+                continue
             curr_target = path[min(wp_idx, len(path) - 1)]
 
             d_target = np.linalg.norm(curr_target - pos)
@@ -666,7 +671,7 @@ class HybridAStarMAPPONavigator:
             goal = self.env.stations[j]
             wps = planner.plan_path(start, goal)
             if not wps or len(wps) < 2:
-                wps = [start, goal]
+                wps = []
             self.controllers[j] = PurePursuit3DController(
                 wps,
                 v_max=self.env.cfg.physics.v_max,
@@ -695,7 +700,7 @@ class HybridAStarMAPPONavigator:
 
                 # Causal RL Residual Navigation:
                 # residual_weight affects ONLY movement command, NOT offloading!
-                if self.residual_weight > 0.0:
+                if self.residual_weight > 0.0 and status not in ('NO_PATH_FOUND', 'GOAL_REACHED'):
                     rl_vel = act_move.squeeze(0).cpu().numpy().astype(np.float32)
                     dist_to_goal = float(np.linalg.norm(self.env.stations[j] - curr_pos))
 
