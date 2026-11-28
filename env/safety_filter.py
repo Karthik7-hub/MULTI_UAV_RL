@@ -1,126 +1,97 @@
-"""
-Analytical Kinematic Projection Safety Filter.
-Provides formal guarantees against:
-1. Obstacle collision (cylindrical obstacle boundary projection)
-2. Inter-UAV collision (minimum separation preservation d_safe)
-3. Airspace boundary containment
+"""Analytical Continuous 3D Kinematic Projection Safety Filter.
+
+Provides synchronized continuous swept safety filtering against:
+1. Finite-height cylindrical & spherical 3D obstacles (via `env.geometry`)
+2. Continuous relative inter-UAV trajectory separation (`d_safe`)
+3. Airspace geofence bounds containment
+4. Honest post-filter continuous validation tracking `proposed_*` vs `actual_*`
+   obstacle and peer collisions separately.
 """
 
+from typing import Any, Dict, List, Sequence, Tuple
 import numpy as np
-from typing import Dict, List, Tuple, Optional
+
+from env.geometry import (
+    NormalizedObstacle,
+    check_segment_cylinder_3d,
+    check_segment_sphere_3d,
+    compute_min_obstacle_clearance_3d,
+    normalize_obstacles,
+    segment_intersects_any_obstacle_3d,
+)
+
+
+def compute_min_clearance(
+    pos: np.ndarray,
+    obstacles: Sequence[Any],
+    margin: float = 2.0,
+    default_if_empty: float = 50.0,
+) -> float:
+    """Computes continuous 3D surface clearance (d_surface - margin) across obstacles."""
+    return compute_min_obstacle_clearance_3d(
+        pos=pos,
+        obstacles=obstacles,
+        margin=margin,
+        default_if_empty=default_if_empty,
+    )
+
 
 class SafetyFilter:
-    """
-    Analytical Kinematic Projection Safety Filter.
-    Enforces physically consistent safety guarantees:
-    1. Continuous line-segment collision detection against cylindrical obstacles (no discrete tunneling).
-    2. Ray-cylinder entry point clamping (stops safely before obstacle; no boundary teleportation).
-    3. Continuous inter-UAV minimum distance preservation along relative trajectory (d_safe).
-    4. Airspace geofence boundary clamping.
-    5. Disentangled tracking of proposed collisions, interventions, and actual collisions.
-    """
+    """Continuous 3D Kinematic Projection Safety Filter."""
+
     def __init__(
         self,
-        obstacles: List[Tuple[float, float, float, float]],
+        obstacles: Sequence[Any],
         d_safe: float = 8.0,
         obstacle_margin: float = 2.0,
-        bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 20.0, 100.0)
+        bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0),
     ):
-        self.obstacles = obstacles
-        self.d_safe = d_safe
-        self.obstacle_margin = obstacle_margin
-        self.x_min, self.x_max, self.y_min, self.y_max, self.z_min, self.z_max = bounds
-        self.last_stats = {
+        self.obstacles: List[Any] = list(obstacles)
+        self.norm_obstacles: Tuple[NormalizedObstacle, ...] = normalize_obstacles(self.obstacles)
+        self.d_safe = float(d_safe)
+        self.obstacle_margin = float(obstacle_margin)
+        self.bounds = tuple(float(b) for b in bounds)
+        self.x_min, self.x_max, self.y_min, self.y_max, self.z_min, self.z_max = self.bounds
+        self.last_stats: Dict[str, Any] = {
             "interventions": 0,
             "proposed_collisions": 0,
-            "actual_collisions": 0
+            "proposed_obstacle_collisions": 0,
+            "proposed_peer_collisions": 0,
+            "actual_collisions": 0,
+            "actual_obstacle_collisions": 0,
+            "actual_peer_collisions": 0,
+            "min_obstacle_clearance": 50.0,
+            "min_inter_uav_separation": 100.0,
         }
 
     def check_segment_cylinder_intersection(
-        self, p0: np.ndarray, p1: np.ndarray, cx: float, cy: float, r: float, h: float,
-        z_min: float = 0.0, z_max: Optional[float] = None
+        self,
+        p0: np.ndarray,
+        p1: np.ndarray,
+        cx: float,
+        cy: float,
+        r: float,
+        h: float,
+        z_min: float = 0.0,
+        z_max: float = None,
     ) -> Tuple[bool, float]:
-        """
-        Calculates exact continuous 3D intersection between segment p0->p1 and finite cylinder.
-        Uses parametric interval clipping: intersects iff [t_in, t_out]_xy overlaps [t_in, t_out]_z.
-        Returns:
-            (intersects, t_entry) where t_entry in [0, 1] is the fractional distance along segment.
-        """
-        eff_r = r + self.obstacle_margin
-        eff_z_min = z_min - self.obstacle_margin
-        eff_z_max = (h if z_max is None else z_max) + self.obstacle_margin
-
-        # 1. Parameter interval in Z: [t_z1, t_z2]
-        dz = p1[2] - p0[2]
-        if abs(dz) < 1e-6:
-            if eff_z_min <= p0[2] <= eff_z_max:
-                t_z1, t_z2 = -float("inf"), float("inf")
-            else:
-                return False, 1.0
-        else:
-            t_a = (eff_z_min - p0[2]) / dz
-            t_b = (eff_z_max - p0[2]) / dz
-            t_z1 = min(t_a, t_b)
-            t_z2 = max(t_a, t_b)
-
-        # 2. Parameter interval in XY: [t_xy1, t_xy2]
-        d_xy = p1[:2] - p0[:2]
-        f_xy = p0[:2] - np.array([cx, cy], dtype=np.float32)
-        a_xy = float(np.dot(d_xy, d_xy))
-
-        if a_xy < 1e-8:
-            if float(np.dot(f_xy, f_xy)) <= eff_r**2:
-                t_xy1, t_xy2 = -float("inf"), float("inf")
-            else:
-                return False, 1.0
-        else:
-            b_xy = float(2.0 * np.dot(f_xy, d_xy))
-            c_xy = float(np.dot(f_xy, f_xy) - eff_r**2)
-            disc_xy = b_xy**2 - 4.0 * a_xy * c_xy
-            if disc_xy < 0.0:
-                return False, 1.0
-            sqrt_d = np.sqrt(disc_xy)
-            t_xy1 = (-b_xy - sqrt_d) / (2.0 * a_xy)
-            t_xy2 = (-b_xy + sqrt_d) / (2.0 * a_xy)
-
-        # 3. Exact parametric interval intersection over [0, 1]
-        t_enter = max(0.0, float(t_z1), float(t_xy1))
-        t_exit = min(1.0, float(t_z2), float(t_xy2))
-
-        if t_enter <= t_exit:
-            return True, float(t_enter)
-
-        return False, 1.0
+        hz_max = float(h if z_max is None else z_max)
+        return check_segment_cylinder_3d(
+            p0, p1, cx, cy, r, z_min, hz_max, margin=self.obstacle_margin
+        )
 
     def check_segment_sphere_intersection(
-        self, p0: np.ndarray, p1: np.ndarray, cx: float, cy: float, cz: float, r: float
+        self,
+        p0: np.ndarray,
+        p1: np.ndarray,
+        cx: float,
+        cy: float,
+        cz: float,
+        r: float,
     ) -> Tuple[bool, float]:
-        """Calculates exact continuous intersection between 3D segment p0->p1 and sphere."""
-        eff_r = r + self.obstacle_margin
-        center = np.array([cx, cy, cz], dtype=np.float32)
-        d = p1 - p0
-        f = p0 - center
-
-        if float(np.dot(f, f)) <= eff_r**2 or float(np.dot(p1 - center, p1 - center)) <= eff_r**2:
-            return True, 0.0
-
-        a = float(np.dot(d, d))
-        if a < 1e-8:
-            return False, 1.0
-
-        b = float(2.0 * np.dot(f, d))
-        c_val = float(np.dot(f, f) - eff_r**2)
-        disc = b**2 - 4.0 * a * c_val
-        if disc < 0.0:
-            return False, 1.0
-
-        sqrt_disc = np.sqrt(disc)
-        t1 = (-b - sqrt_disc) / (2.0 * a)
-        t2 = (-b + sqrt_disc) / (2.0 * a)
-
-        if max(0.0, float(t1)) <= min(1.0, float(t2)):
-            return True, max(0.0, float(t1))
-        return False, 1.0
+        return check_segment_sphere_3d(
+            p0, p1, cx, cy, cz, r, margin=self.obstacle_margin
+        )
 
     @staticmethod
     def _relative_trajectory_collision(
@@ -130,220 +101,230 @@ class SafetyFilter:
         end_b: np.ndarray,
         min_separation: float,
     ) -> Tuple[bool, float]:
-        """Return whether two simultaneous line segments breach separation.
-
-        Relative motion turns the two-UAV problem into a segment from
-        ``start_a - start_b`` to ``end_a - end_b`` around the origin.  The
-        first root of the separation sphere gives the latest safe fraction of
-        the proposed movement.
-        """
-        relative_start = np.asarray(start_a, dtype=np.float32) - np.asarray(start_b, dtype=np.float32)
-        relative_delta = (
-            np.asarray(end_a, dtype=np.float32)
-            - np.asarray(end_b, dtype=np.float32)
-            - relative_start
+        """Checks whether simultaneous linear segments breach minimum 3D separation."""
+        rel_start = np.asarray(start_a, dtype=np.float32) - np.asarray(start_b, dtype=np.float32)
+        rel_delta = (
+            (np.asarray(end_a, dtype=np.float32) - np.asarray(end_b, dtype=np.float32))
+            - rel_start
         )
-        delta_sq = float(np.dot(relative_delta, relative_delta))
+        delta_sq = float(np.dot(rel_delta, rel_delta))
 
         if delta_sq < 1e-12:
-            return float(np.linalg.norm(relative_start)) < min_separation, 0.0
+            return float(np.linalg.norm(rel_start)) < min_separation, 0.0
 
-        t_closest = float(np.clip(-np.dot(relative_start, relative_delta) / delta_sq, 0.0, 1.0))
-        closest = relative_start + t_closest * relative_delta
+        t_closest = float(np.clip(-float(np.dot(rel_start, rel_delta)) / delta_sq, 0.0, 1.0))
+        closest = rel_start + t_closest * rel_delta
         if float(np.linalg.norm(closest)) >= min_separation:
             return False, 1.0
 
-        start_distance = float(np.linalg.norm(relative_start))
-        if start_distance <= min_separation:
+        start_dist = float(np.linalg.norm(rel_start))
+        if start_dist <= min_separation:
             return True, 0.0
 
-        b_term = float(2.0 * np.dot(relative_start, relative_delta))
-        c_term = float(np.dot(relative_start, relative_start) - min_separation ** 2)
-        discriminant = b_term ** 2 - 4.0 * delta_sq * c_term
-        if discriminant <= 0.0:
+        b_term = float(2.0 * np.dot(rel_start, rel_delta))
+        c_term = float(np.dot(rel_start, rel_start) - min_separation ** 2)
+        disc = b_term ** 2 - 4.0 * delta_sq * c_term
+        if disc <= 0.0:
             return True, t_closest
-
-        t_entry = (-b_term - np.sqrt(discriminant)) / (2.0 * delta_sq)
+        t_entry = (-b_term - np.sqrt(disc)) / (2.0 * delta_sq)
         return True, float(np.clip(t_entry, 0.0, 1.0))
+
+    def _project_from_obstacle(
+        self,
+        p0: np.ndarray,
+        p1: np.ndarray,
+        obs: NormalizedObstacle,
+        t_entry: float,
+    ) -> np.ndarray:
+        """Stops or pushes UAV safely outside inflated obstacle surface without teleporting to p1."""
+        eff_r = obs.radius + self.obstacle_margin
+        if t_entry > 0.0:
+            safe_t = max(0.0, t_entry - 0.02)
+            p_safe = (p0 + safe_t * (p1 - p0)).astype(np.float32)
+        else:
+            # Never copy p1 when starting on/inside obstacle boundary (prevents wall tunneling)
+            p_safe = np.copy(p0)
+
+        if obs.kind == "sphere":
+            center = np.array([obs.cx, obs.cy, obs.cz], dtype=np.float32)
+            diff = p_safe - center
+            dist = float(np.linalg.norm(diff))
+            if dist < eff_r:
+                n_out = (diff / dist) if dist > 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
+                p_safe = (center + n_out * (eff_r + 0.05)).astype(np.float32)
+            return p_safe
+
+        # Finite cylinder
+        c_xy = np.array([obs.cx, obs.cy], dtype=np.float32)
+        d_out = p_safe[:2] - c_xy
+        dist_out = float(np.linalg.norm(d_out))
+        eff_z_max = obs.z_max + self.obstacle_margin
+        dist_to_top = eff_z_max - float(p_safe[2])
+        if 0.0 <= dist_to_top < max(0.5, eff_r - dist_out) and (eff_z_max + 0.05) <= self.z_max:
+            p_safe[2] = eff_z_max + 0.05
+        elif dist_out < eff_r:
+            n_out = (d_out / dist_out) if dist_out > 1e-4 else np.array([1.0, 0.0], dtype=np.float32)
+            p_safe[:2] = c_xy + n_out * (eff_r + 0.05)
+        return p_safe
 
     def filter_trajectories(
         self,
         proposed_positions: Dict[int, np.ndarray],
         current_positions: Dict[int, np.ndarray],
-        enable_filter: bool = True
+        enable_filter: bool = True,
     ) -> Tuple[Dict[int, np.ndarray], int]:
-        """
-        Analyzes the proposed 3D positions of all UAVs against continuous obstacle segments,
-        peer separations, and geofence bounds.
-        
-        If enable_filter is True:
-            Intervenes physically: stops UAV along approach vector before penetration.
-        If enable_filter is False:
-            Passes proposed positions through and records actual collisions.
-            
-        Returns:
-            (filtered_positions, interventions_count)
-        """
-        filtered = {j: np.copy(pos) for j, pos in proposed_positions.items()}
+        """Filters simultaneous UAV step displacements and records honest collision telemetry."""
+        uav_ids = sorted(proposed_positions.keys())
+        filtered: Dict[int, np.ndarray] = {
+            j: np.asarray(proposed_positions[j], dtype=np.float32).copy() for j in uav_ids
+        }
         interventions = 0
-        proposed_collisions = 0
-        actual_collisions = 0
-        num_uavs = len(proposed_positions)
+        proposed_obs_cols = 0
+        proposed_peer_cols = 0
 
-        # ---------------------------------------------------------------------
-        # 1. Continuous Cylindrical & Spherical Obstacle Collision Check & Multi-Pass Projection
-        # ---------------------------------------------------------------------
-        for pass_idx in range(3):
-            any_intervention_in_pass = False
-            for j in range(num_uavs):
-                p0 = current_positions[j]
-                p1 = filtered[j]
+        # 0. Count raw proposed obstacle & peer collisions prior to projection
+        for j in uav_ids:
+            p0 = np.asarray(current_positions[j], dtype=np.float32)
+            p1 = np.asarray(proposed_positions[j], dtype=np.float32)
+            if segment_intersects_any_obstacle_3d(p0, p1, self.norm_obstacles, margin=self.obstacle_margin):
+                proposed_obs_cols += 1
 
-                for obs in self.obstacles:
-                    is_sphere = False
-                    z_min_obs = 0.0
-                    z_max_obs = 100.0
-                    if isinstance(obs, dict):
-                        is_sphere = (obs.get("type") == "sphere")
-                        if is_sphere:
-                            cx, cy, cz, r = obs["cx"], obs["cy"], obs["cz"], obs["radius"]
+        for idx_a in range(len(uav_ids)):
+            ja = uav_ids[idx_a]
+            for idx_b in range(idx_a + 1, len(uav_ids)):
+                jb = uav_ids[idx_b]
+                collides, _ = self._relative_trajectory_collision(
+                    current_positions[ja],
+                    proposed_positions[ja],
+                    current_positions[jb],
+                    proposed_positions[jb],
+                    self.d_safe,
+                )
+                if collides:
+                    proposed_peer_cols += 1
+
+        # 1. Iterative Obstacle Projection (when enabled)
+        if enable_filter:
+            for _ in range(3):
+                any_obs_interv = False
+                for j in uav_ids:
+                    p0 = np.asarray(current_positions[j], dtype=np.float32)
+                    p1 = filtered[j]
+                    for obs in self.norm_obstacles:
+                        if obs.kind == "sphere":
+                            hit, t_entry = check_segment_sphere_3d(
+                                p0, p1, obs.cx, obs.cy, obs.cz, obs.radius, margin=self.obstacle_margin
+                            )
                         else:
-                            cx, cy, r, h = obs["cx"], obs["cy"], obs["radius"], obs["height"]
-                            z_min_obs = float(obs.get("z_min", 0.0))
-                            z_max_obs = float(obs.get("z_max", h))
-                    elif len(obs) == 5:
-                        is_sphere = True
-                        cx, cy, cz, r = obs[0], obs[1], obs[2], obs[3]
-                    else:
-                        cx, cy, r, h = obs[0], obs[1], obs[2], obs[3]
-                        z_min_obs = 0.0
-                        z_max_obs = h
-
-                    if is_sphere:
-                        intersects, t_entry = self.check_segment_sphere_intersection(p0, p1, cx, cy, cz, r)
-                    else:
-                        intersects, t_entry = self.check_segment_cylinder_intersection(
-                            p0, p1, cx, cy, r, h, z_min=z_min_obs, z_max=z_max_obs
-                        )
-
-                    if intersects:
-                        if pass_idx == 0:
-                            proposed_collisions += 1
-                        if enable_filter:
+                            hit, t_entry = check_segment_cylinder_3d(
+                                p0, p1, obs.cx, obs.cy, obs.radius, obs.z_min, obs.z_max, margin=self.obstacle_margin
+                            )
+                        if hit:
                             interventions += 1
-                            any_intervention_in_pass = True
-                            eff_r = r + self.obstacle_margin
-                            
-                            # Safe braking stop: clamp displacement just before the obstacle surface
-                            if t_entry > 0.0:
-                                safe_t = max(0.0, t_entry - 0.02)
-                                p_safe = p0 + safe_t * (p1 - p0)
-                            else:
-                                p_safe = np.copy(p1)
-
-                            if is_sphere:
-                                c_3d = np.array([cx, cy, cz], dtype=np.float32)
-                                d_out = p_safe - c_3d
-                                dist_out = float(np.linalg.norm(d_out))
-                                if dist_out < eff_r:
-                                    n_out = (d_out / dist_out) if dist_out > 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
-                                    p_safe = c_3d + n_out * (eff_r + 0.05)
-                            else:
-                                c_xy = np.array([cx, cy], dtype=np.float32)
-                                d_out = p_safe[:2] - c_xy
-                                dist_out = float(np.linalg.norm(d_out))
-                                eff_z_max = z_max_obs + self.obstacle_margin
-                                dist_to_top = eff_z_max - p_safe[2]
-
-                                if 0 < dist_to_top < (eff_r - dist_out) and (eff_z_max + 0.05) <= self.z_max:
-                                    # Overflight top clearance
-                                    p_safe[2] = eff_z_max + 0.05
-                                else:
-                                    # Lateral radial pushout
-                                    if dist_out < eff_r:
-                                        n_out = (d_out / dist_out) if dist_out > 1e-4 else np.array([1.0, 0.0], dtype=np.float32)
-                                        p_safe[:2] = c_xy + n_out * (eff_r + 0.05)
-
+                            any_obs_interv = True
+                            p_safe = self._project_from_obstacle(p0, p1, obs, t_entry)
                             filtered[j] = p_safe
                             p1 = p_safe
+                if not any_obs_interv:
+                    break
+
+            # Clamp within airspace bounds before peer check
+            for j in uav_ids:
+                filtered[j][0] = np.clip(filtered[j][0], self.x_min, self.x_max)
+                filtered[j][1] = np.clip(filtered[j][1], self.y_min, self.y_max)
+                filtered[j][2] = np.clip(filtered[j][2], self.z_min, self.z_max)
+
+            # 2. Iterative Inter-UAV Continuous Separation Filtering
+            for _ in range(3):
+                any_peer_interv = False
+                for idx_a in range(len(uav_ids)):
+                    ja = uav_ids[idx_a]
+                    for idx_b in range(idx_a + 1, len(uav_ids)):
+                        jb = uav_ids[idx_b]
+                        collides, t_entry = self._relative_trajectory_collision(
+                            current_positions[ja],
+                            filtered[ja],
+                            current_positions[jb],
+                            filtered[jb],
+                            self.d_safe,
+                        )
+                        if not collides:
+                            continue
+                        interventions += 1
+                        any_peer_interv = True
+                        initial_sep = float(np.linalg.norm(current_positions[ja] - current_positions[jb]))
+                        if initial_sep >= self.d_safe - 1e-6:
+                            safe_t = max(0.0, t_entry - 1e-3)
+                            filtered[ja] = current_positions[ja] + safe_t * (filtered[ja] - current_positions[ja])
+                            filtered[jb] = current_positions[jb] + safe_t * (filtered[jb] - current_positions[jb])
                         else:
-                            if pass_idx == 0:
-                                actual_collisions += 1
+                            pa, pb = filtered[ja], filtered[jb]
+                            end_sep = float(np.linalg.norm(pa - pb))
+                            if end_sep > 1e-6:
+                                direction = (pa - pb) / end_sep
+                            else:
+                                init_dir = current_positions[ja] - current_positions[jb]
+                                init_norm = float(np.linalg.norm(init_dir))
+                                direction = (
+                                    init_dir / init_norm
+                                    if init_norm > 1e-6
+                                    else np.array([1.0, 0.0, 0.0], dtype=np.float32)
+                                )
+                            midpoint = 0.5 * (pa + pb)
+                            filtered[ja] = midpoint + 0.5 * self.d_safe * direction
+                            filtered[jb] = midpoint - 0.5 * self.d_safe * direction
+                if not any_peer_interv:
+                    break
 
-            if not any_intervention_in_pass:
-                break
-
-        # ---------------------------------------------------------------------
-        # 2. Inter-UAV Separation Preservation (Continuous relative motion)
-        # ---------------------------------------------------------------------
-        # Clamp first so the peer check evaluates the positions that will
-        # actually be applied, rather than an out-of-bounds intermediate.
-        for j in range(num_uavs):
+        # 3. Geofence Containment
+        for j in uav_ids:
             filtered[j][0] = np.clip(filtered[j][0], self.x_min, self.x_max)
             filtered[j][1] = np.clip(filtered[j][1], self.y_min, self.y_max)
             filtered[j][2] = np.clip(filtered[j][2], self.z_min, self.z_max)
 
-        max_peer_passes = 3 if enable_filter else 1
-        for pass_idx in range(max_peer_passes):
-            any_peer_intervention = False
-            for j in range(num_uavs):
-                for k in range(j + 1, num_uavs):
-                    collides, t_entry = self._relative_trajectory_collision(
-                        current_positions[j], filtered[j], current_positions[k], filtered[k], self.d_safe
-                    )
-                    if not collides:
-                        continue
+        # 4. Honest post-filter continuous validation
+        actual_obs_cols = 0
+        actual_peer_cols = 0
+        tol_margin = max(0.0, self.obstacle_margin - 1e-2)
+        for j in uav_ids:
+            p0 = np.asarray(current_positions[j], dtype=np.float32)
+            pf = filtered[j]
+            if segment_intersects_any_obstacle_3d(p0, pf, self.norm_obstacles, margin=tol_margin):
+                actual_obs_cols += 1
 
-                    if pass_idx == 0:
-                        proposed_collisions += 1
+        min_peer_sep = 100.0
+        for idx_a in range(len(uav_ids)):
+            ja = uav_ids[idx_a]
+            for idx_b in range(idx_a + 1, len(uav_ids)):
+                jb = uav_ids[idx_b]
+                d_ab = float(np.linalg.norm(filtered[ja] - filtered[jb]))
+                if d_ab < min_peer_sep:
+                    min_peer_sep = d_ab
+                collides, _ = self._relative_trajectory_collision(
+                    current_positions[ja],
+                    filtered[ja],
+                    current_positions[jb],
+                    filtered[jb],
+                    max(0.0, self.d_safe - 1e-2),
+                )
+                if collides:
+                    actual_peer_cols += 1
 
-                    if not enable_filter:
-                        actual_collisions += 1
-                        continue
-
-                    interventions += 1
-                    any_peer_intervention = True
-                    initial_sep = float(np.linalg.norm(current_positions[j] - current_positions[k]))
-
-                    if initial_sep >= self.d_safe - 1e-6:
-                        # Stop both UAVs immediately before their first
-                        # separation-boundary crossing.  This also catches
-                        # endpoint-safe swaps, which endpoint-only checks miss.
-                        safe_t = max(0.0, t_entry - 1e-3)
-                        filtered[j] = current_positions[j] + safe_t * (filtered[j] - current_positions[j])
-                        filtered[k] = current_positions[k] + safe_t * (filtered[k] - current_positions[k])
-                    else:
-                        # A caller may already provide an unsafe state.  That
-                        # past collision cannot be undone, but the resulting
-                        # positions are projected back to the separation shell.
-                        p_j = filtered[j]
-                        p_k = filtered[k]
-                        endpoint_sep = float(np.linalg.norm(p_j - p_k))
-                        if endpoint_sep > 1e-6:
-                            direction = (p_j - p_k) / endpoint_sep
-                        else:
-                            initial_dir = current_positions[j] - current_positions[k]
-                            initial_norm = float(np.linalg.norm(initial_dir))
-                            direction = initial_dir / initial_norm if initial_norm > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
-                        midpoint = 0.5 * (p_j + p_k)
-                        filtered[j] = midpoint + 0.5 * self.d_safe * direction
-                        filtered[k] = midpoint - 0.5 * self.d_safe * direction
-
-            if not any_peer_intervention:
-                break
-
-        # ---------------------------------------------------------------------
-        # 3. Airspace Geofence Containment
-        # ---------------------------------------------------------------------
-        for j in range(num_uavs):
-            filtered[j][0] = np.clip(filtered[j][0], self.x_min, self.x_max)
-            filtered[j][1] = np.clip(filtered[j][1], self.y_min, self.y_max)
-            filtered[j][2] = np.clip(filtered[j][2], self.z_min, self.z_max)
+        min_obs_clear = min(
+            (compute_min_obstacle_clearance_3d(filtered[j], self.norm_obstacles, margin=0.0, default_if_empty=50.0) for j in uav_ids),
+            default=50.0,
+        )
 
         self.last_stats = {
             "interventions": interventions,
-            "proposed_collisions": proposed_collisions,
-            "actual_collisions": actual_collisions
+            "proposed_obstacle_collisions": proposed_obs_cols,
+            "proposed_peer_collisions": proposed_peer_cols,
+            "proposed_collisions": proposed_obs_cols + proposed_peer_cols,
+            "actual_obstacle_collisions": actual_obs_cols,
+            "actual_peer_collisions": actual_peer_cols,
+            "actual_collisions": actual_obs_cols + actual_peer_cols,
+            "min_obstacle_clearance": float(min_obs_clear),
+            "min_inter_uav_separation": float(min_peer_sep),
         }
         return filtered, interventions
 
@@ -351,47 +332,9 @@ class SafetyFilter:
         self,
         proposed_positions: Dict[int, np.ndarray],
         current_positions: Dict[int, np.ndarray],
-        enable_filter: bool = True
-    ) -> Tuple[Dict[int, np.ndarray], int, Dict[str, int]]:
-        filtered, interventions = self.filter_trajectories(proposed_positions, current_positions, enable_filter=enable_filter)
+        enable_filter: bool = True,
+    ) -> Tuple[Dict[int, np.ndarray], int, Dict[str, Any]]:
+        filtered, interventions = self.filter_trajectories(
+            proposed_positions, current_positions, enable_filter=enable_filter
+        )
         return filtered, interventions, self.last_stats
-
-def compute_min_clearance(pos: np.ndarray, obstacles: list, margin: float = 2.0) -> float:
-    """Computes continuous surface clearance to all cylindrical and spherical obstacles."""
-    clearances = []
-    for obs in obstacles:
-        is_sphere = obs.get("type") == "sphere" if isinstance(obs, dict) else len(obs) == 5
-        if is_sphere:
-            cx, cy, cz, r = obs["cx"], obs["cy"], obs["cz"], obs["radius"] if isinstance(obs, dict) else (obs[0], obs[1], obs[2], obs[3])
-            d_3d = float(np.linalg.norm(pos - np.array([cx, cy, cz])))
-            clearances.append(d_3d - (r + margin))
-        else:
-            if isinstance(obs, dict):
-                cx, cy, r, h = float(obs["cx"]), float(obs["cy"]), float(obs["radius"]), float(obs["height"])
-                z_min_obs = float(obs.get("z_min", 0.0))
-                z_max_obs = float(obs.get("z_max", h))
-            else:
-                cx, cy, r, h = float(obs[0]), float(obs[1]), float(obs[2]), float(obs[3])
-                z_min_obs = 0.0
-                z_max_obs = h
-
-            d_xy = float(np.linalg.norm(pos[:2] - np.array([cx, cy])))
-            delta_xy = max(0.0, d_xy - r)
-            if pos[2] > z_max_obs:
-                delta_z = pos[2] - z_max_obs
-            elif pos[2] < z_min_obs:
-                delta_z = z_min_obs - pos[2]
-            else:
-                delta_z = 0.0
-
-            if delta_xy > 0.0 and delta_z > 0.0:
-                d_surface = np.sqrt(delta_xy**2 + delta_z**2)
-            elif delta_xy > 0.0:
-                d_surface = delta_xy
-            elif delta_z > 0.0:
-                d_surface = delta_z
-            else:
-                d_surface = -min(r - d_xy, pos[2] - z_min_obs, z_max_obs - pos[2])
-
-            clearances.append(float(d_surface - margin))
-    return float(min(clearances)) if clearances else 50.0

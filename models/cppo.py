@@ -1,294 +1,353 @@
-"""
-Centralized Proximal Policy Optimization (CPPO) Baseline.
-Implements Centralized Training with Centralized Execution (CTCE):
-- Centralized Actor takes global state and predicts joint actions for all UAVs simultaneously.
-- Centralized Critic takes global state and predicts V(s).
-Provides the upper-bound centralized coordination comparison against CTDE (MAPPO) and DTDE (IPPO).
+"""Navigation-Only CPPO (Centralized PPO / CTCE Upper-Bound Baseline).
+
+Centralized policy mapping full global fleet state `s_t` -> simultaneous joint 3D
+continuous displacements for all N UAVs (`(N, 3)`). Completely programmatic
+`state_dim` and `num_uavs` (zero hardcoded dimensions, zero MEC heads).
 """
 
-import os
+import math
+from typing import Any, Dict, List, Optional, Tuple
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.distributions import Categorical, Normal
-import numpy as np
-from typing import Dict, Tuple
+from torch.distributions import Normal
 
+from env.observation_builder import NAV_SCHEMA_VERSION
+from models.mappo import CriticNetwork, IncompatibleCheckpointError, _orthogonal_init
 from utils.device import DeviceManager
 
-class CentralizedActorNetwork(nn.Module):
-    def __init__(self, state_dim: int, num_uavs: int = 4, num_offload_actions: int = 5, hidden_dim: int = 128, max_disp: float = 15.0):
-        super().__init__()
-        self.num_uavs = num_uavs
-        self.num_offload_actions = num_offload_actions
-        self.max_disp = max_disp
 
-        # Two-Stream Decoupled Architecture for Centralized Actor:
-        # State: 40 dims (10 per UAV: pos(3), vel(3), dist(1), task(3))
-        # Nav features: pos, vel, dist for all 4 UAVs (7 * 4 = 28 dims)
-        # Offload features: pos, task, dist for all 4 UAVs (7 * 4 = 28 dims)
-        self.nav_indices = []
-        self.offload_indices = []
-        if state_dim == 52:
-            for j in range(num_uavs):
-                # 10 nav features: pos(0:3), vel(3:6), vec_s(6:9), dist_s(9)
-                self.nav_indices.extend([j * 13 + k for k in range(10)])
-                # 7 offload features: pos(0:3), dist_s(9), task(10:13)
-                self.offload_indices.extend([j * 13 + 0, j * 13 + 1, j * 13 + 2, j * 13 + 9, j * 13 + 10, j * 13 + 11, j * 13 + 12])
-            self.nav_dim = 40
-            self.offload_dim = 28
-        else:
-            for j in range(num_uavs):
-                self.nav_indices.extend([j * 10 + k for k in range(7)])
-                self.offload_indices.extend([j * 10 + 0, j * 10 + 1, j * 10 + 2, j * 10 + 6, j * 10 + 7, j * 10 + 8, j * 10 + 9])
-            self.nav_dim = len(self.nav_indices) if state_dim == 40 else state_dim
-            self.offload_dim = len(self.offload_indices) if state_dim == 40 else state_dim
+class CPPOActor(nn.Module):
+    """Centralized Gaussian policy outputting simultaneous 3D actions for all N UAVs."""
 
-        self.nav_backbone = nn.Sequential(
-            nn.Linear(self.nav_dim, hidden_dim * 2),
-            nn.LayerNorm(hidden_dim * 2),
-            nn.Tanh(),
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.Tanh()
-        )
-        self.move_mean_head = nn.Linear(hidden_dim, num_uavs * 3)
-        self.move_log_std = nn.Parameter(torch.zeros(num_uavs * 3) - 0.2)
-
-        self.offload_backbone = nn.Sequential(
-            nn.Linear(self.offload_dim, hidden_dim * 2),
-            nn.LayerNorm(hidden_dim * 2),
-            nn.Tanh(),
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.Tanh()
-        )
-        self.offload_heads = nn.ModuleList([
-            nn.Linear(hidden_dim, num_offload_actions) for _ in range(num_uavs)
-        ])
-
-    def forward(self, state: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if state.shape[-1] in [40, 52]:
-            nav_feat = state[..., self.nav_indices]
-            offload_feat = state[..., self.offload_indices]
-        else:
-            nav_feat = state
-            offload_feat = state
-
-        nav_h = self.nav_backbone(nav_feat)
-        offload_h = self.offload_backbone(offload_feat)
-
-        raw_move = self.move_mean_head(nav_h).view(-1, self.num_uavs, 3)
-        if state.shape[-1] == 52:
-            d_list = [state[..., j * 13 + 9: j * 13 + 10] * 200.0 for j in range(self.num_uavs)]
-            d_all = torch.stack(d_list, dim=-2)
-            allowed = torch.clamp(d_all * 0.8, 0.3, self.max_disp)
-            move_mean = torch.tanh(raw_move) * allowed
-        else:
-            move_mean = torch.tanh(raw_move) * self.max_disp
-        move_std = torch.exp(torch.clamp(self.move_log_std, -2.0, 0.5)).view(-1, self.num_uavs, 3)
-
-        logits_list = [head(offload_h).unsqueeze(1) for head in self.offload_heads]
-        offload_logits = torch.cat(logits_list, dim=1)
-
-        return offload_logits, move_mean, move_std
-
-    def sample_action(self, state: torch.Tensor, deterministic: bool = False):
-        logits, mean, std = self.forward(state)
-        # logits shape: (batch, num_uavs, num_actions)
-        dist_offload = Categorical(logits=logits)
-        dist_move = Normal(mean, std)
-
-        if deterministic:
-            act_offload = torch.argmax(logits, dim=-1)
-            act_move = mean
-        else:
-            act_offload = dist_offload.sample()
-            act_move = dist_move.sample()
-
-        log_prob_offload = dist_offload.log_prob(act_offload).sum(dim=-1)
-        log_prob_move = dist_move.log_prob(act_move).sum(dim=[-1, -2])
-        total_log_prob = log_prob_offload + log_prob_move
-
-        return act_move, act_offload, total_log_prob
-
-    def evaluate_actions(self, state: torch.Tensor, act_move: torch.Tensor, act_offload: torch.Tensor):
-        logits, mean, std = self.forward(state)
-        dist_offload = Categorical(logits=logits)
-        dist_move = Normal(mean, std)
-
-        log_prob_offload = dist_offload.log_prob(act_offload).sum(dim=-1)
-        log_prob_move = dist_move.log_prob(act_move).sum(dim=[-1, -2])
-        total_log_prob = log_prob_offload + log_prob_move
-
-        entropy = dist_offload.entropy().sum(dim=-1) + dist_move.entropy().sum(dim=[-1, -2])
-        return total_log_prob, entropy
-
-class CentralizedCriticNetwork(nn.Module):
-    def __init__(self, state_dim: int, hidden_dim: int = 128):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim * 2),
-            nn.LayerNorm(hidden_dim * 2),
-            nn.Tanh(),
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.Tanh(),
-            nn.Linear(hidden_dim, 1)
-        )
-
-    def forward(self, state: torch.Tensor) -> torch.Tensor:
-        return self.net(state)
-
-class CPPOAgent:
-    """Centralized PPO Agent for Multi-UAV Joint Navigation and Offloading."""
     def __init__(
         self,
         state_dim: int,
         num_uavs: int = 4,
-        num_offload_actions: int = 5,
         hidden_dim: int = 128,
+        v_max: float = 15.0,
+        delta_t: float = 1.0,
+        action_scale: Optional[float] = None,
+    ):
+        super().__init__()
+        self.state_dim = int(state_dim)
+        self.num_uavs = int(num_uavs)
+        self.hidden_dim = int(hidden_dim)
+        self.action_scale = float(action_scale if action_scale is not None else (float(v_max) * float(delta_t)))
+
+        self.backbone = nn.Sequential(
+            nn.Linear(self.state_dim, self.hidden_dim),
+            nn.Tanh(),
+            nn.Linear(self.hidden_dim, self.hidden_dim),
+            nn.Tanh(),
+        )
+        self.move_mean_head = nn.Linear(self.hidden_dim, self.num_uavs * 3)
+        self.move_log_std = nn.Parameter(torch.full((self.num_uavs, 3), -0.5))
+
+        for m in self.backbone:
+            _orthogonal_init(m, gain=math.sqrt(2.0))
+        _orthogonal_init(self.move_mean_head, gain=0.01)
+
+    def forward(self, global_state: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        feat = self.backbone(global_state)
+        batch_sz = feat.shape[0]
+        mean = torch.tanh(self.move_mean_head(feat)).reshape(batch_sz, self.num_uavs, 3) * self.action_scale
+        log_std = torch.clamp(self.move_log_std, -4.0, 0.5).unsqueeze(0).expand_as(mean)
+        return mean, torch.exp(log_std)
+
+    def sample_actions(
+        self, global_state: torch.Tensor, deterministic: bool = False
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        mean, std = self.forward(global_state)
+        dist = Normal(mean, std)
+        acts = mean if deterministic else dist.sample()
+        log_prob = dist.log_prob(acts).sum(dim=(1, 2))
+        return acts, log_prob
+
+    def evaluate_actions(
+        self, global_state: torch.Tensor, raw_actions: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        mean, std = self.forward(global_state)
+        dist = Normal(mean, std)
+        log_prob = dist.log_prob(raw_actions).sum(dim=(1, 2))
+        entropy = dist.entropy().sum(dim=(1, 2))
+        return log_prob, entropy
+
+
+class CPPORolloutBuffer:
+    """Multi-episode CTCE Rollout Buffer with exact per-episode GAE boundaries."""
+
+    def __init__(self, state_dim: int, num_uavs: int = 4):
+        self.state_dim = int(state_dim)
+        self.num_uavs = int(num_uavs)
+        self.clear()
+
+    def clear(self) -> None:
+        self.states: List[np.ndarray] = []
+        self.actions: List[np.ndarray] = []
+        self.log_probs: List[float] = []
+        self.rewards: List[float] = []
+        self.dones: List[float] = []
+        self.values: List[float] = []
+        self.episode_ends: List[bool] = []
+        self.terminateds: List[bool] = []
+        self.boundary_next_vals: List[float] = []
+        self.advantages: Optional[np.ndarray] = None
+        self.returns: Optional[np.ndarray] = None
+
+    def __len__(self) -> int:
+        return len(self.rewards)
+
+    def add(
+        self,
+        state: np.ndarray,
+        actions_arr: np.ndarray,
+        log_prob: float,
+        reward: float,
+        done: bool,
+        value: float,
+        terminated: Optional[bool] = None,
+        next_value: float = 0.0,
+    ) -> None:
+        is_end = bool(done)
+        is_term = bool(done) if terminated is None else bool(terminated)
+        self.states.append(np.asarray(state, dtype=np.float32))
+        self.actions.append(np.asarray(actions_arr, dtype=np.float32))
+        self.log_probs.append(float(log_prob))
+        self.rewards.append(float(reward))
+        self.dones.append(1.0 if done else 0.0)
+        self.values.append(float(value))
+        self.episode_ends.append(is_end)
+        self.terminateds.append(is_term)
+        self.boundary_next_vals.append(0.0 if (is_end and is_term) else (float(next_value) if is_end else 0.0))
+
+    def finish_episode(self, last_value: float = 0.0, terminated: bool = False) -> None:
+        if not self.rewards:
+            return
+        self.episode_ends[-1] = True
+        self.terminateds[-1] = bool(terminated)
+        self.boundary_next_vals[-1] = 0.0 if terminated else float(last_value)
+
+    def compute_returns_and_advantages(
+        self, last_value: float = 0.0, gamma: float = 0.99, gae_lambda: float = 0.95
+    ) -> None:
+        T = len(self.rewards)
+        if T == 0:
+            self.advantages = np.zeros(0, dtype=np.float32)
+            self.returns = np.zeros(0, dtype=np.float32)
+            return
+
+        adv = np.zeros(T, dtype=np.float32)
+        gae = 0.0
+        end_flags = list(self.episode_ends)
+        term_flags = list(self.terminateds)
+        next_vals = list(self.boundary_next_vals)
+        if not end_flags[-1]:
+            end_flags[-1] = True
+            term_flags[-1] = False
+            next_vals[-1] = float(last_value)
+
+        for t in reversed(range(T)):
+            if end_flags[t]:
+                gae = 0.0
+                next_v = 0.0 if term_flags[t] else float(next_vals[t])
+            else:
+                next_v = float(self.values[t + 1])
+            delta = float(self.rewards[t]) + gamma * next_v - float(self.values[t])
+            gae = delta + gamma * gae_lambda * gae
+            adv[t] = gae
+
+        self.advantages = adv
+        self.returns = (adv + np.asarray(self.values, dtype=np.float32)).astype(np.float32)
+
+
+class CPPOAgent:
+    """Centralized PPO (CTCE) Agent for Navigation-Only Upper-Bound Benchmarking."""
+
+    algorithm_name = "cppo"
+
+    def __init__(
+        self,
+        state_dim: int,
+        num_uavs: int = 4,
+        hidden_dim: int = 128,
+        critic_hidden_dim: Optional[int] = None,
+        v_max: float = 15.0,
+        delta_t: float = 1.0,
         actor_lr: float = 3e-4,
         critic_lr: float = 1e-3,
-        clip_eps: float = 0.2,
+        gamma: float = 0.99,
+        gae_lambda: float = 0.95,
+        clip_epsilon: float = 0.2,
         entropy_coef: float = 0.01,
+        value_loss_coef: float = 0.5,
         max_grad_norm: float = 0.5,
-        device: str = "auto"
+        ppo_epochs: int = 5,
+        batch_size: int = 128,
+        device: str = "auto",
     ):
-        self.state_dim = state_dim
-        self.num_uavs = num_uavs
-        self.num_offload_actions = num_offload_actions
-        self.clip_eps = clip_eps
-        self.entropy_coef = entropy_coef
-        self.max_grad_norm = max_grad_norm
+        self.device = DeviceManager.select_device(device)
+        self.state_dim = int(state_dim)
+        self.num_uavs = int(num_uavs)
+        self.hidden_dim = int(hidden_dim)
+        self.critic_hidden_dim = int(critic_hidden_dim if critic_hidden_dim is not None else hidden_dim)
+        self.v_max = float(v_max)
+        self.delta_t = float(delta_t)
+        self.gamma = float(gamma)
+        self.gae_lambda = float(gae_lambda)
+        self.clip_epsilon = float(clip_epsilon)
+        self.entropy_coef = float(entropy_coef)
+        self.value_loss_coef = float(value_loss_coef)
+        self.max_grad_norm = float(max_grad_norm)
+        self.ppo_epochs = int(ppo_epochs)
+        self.batch_size = int(batch_size)
 
-        self.device = DeviceManager.select_device(device) if isinstance(device, str) else device
-
-        self.actor = CentralizedActorNetwork(state_dim, num_uavs, num_offload_actions, hidden_dim).to(self.device)
-        self.critic = CentralizedCriticNetwork(state_dim, hidden_dim).to(self.device)
+        self.actor = CPPOActor(self.state_dim, self.num_uavs, self.hidden_dim, self.v_max, self.delta_t).to(self.device)
+        self.action_scale = float(self.actor.action_scale)
+        self.critic = CriticNetwork(self.state_dim, self.critic_hidden_dim).to(self.device)
 
         self.actor_opt = optim.Adam(self.actor.parameters(), lr=actor_lr, eps=1e-5)
         self.critic_opt = optim.Adam(self.critic.parameters(), lr=critic_lr, eps=1e-5)
+        self.buffer = CPPORolloutBuffer(self.state_dim, self.num_uavs)
 
-    def get_actions(self, state: np.ndarray, deterministic: bool = False):
-        self.actor.eval()
-        with torch.no_grad():
-            t_s = torch.tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
-            move, offload, log_p = self.actor.sample_action(t_s, deterministic=deterministic)
-
-            m_np = move.squeeze(0).cpu().numpy()          # (num_uavs, 3)
-            o_np = offload.squeeze(0).cpu().numpy()        # (num_uavs,)
-            lp_float = float(log_p.squeeze(0).item())
-
-            actions = {j: {"move": m_np[j], "offload": int(o_np[j])} for j in range(self.num_uavs)}
-            act_move_dict = {j: m_np[j] for j in range(self.num_uavs)}
-            act_offload_dict = {j: int(o_np[j]) for j in range(self.num_uavs)}
-
-        return actions, act_move_dict, act_offload_dict, lp_float
-
+    @torch.no_grad()
     def get_value(self, state: np.ndarray) -> float:
-        self.critic.eval()
-        with torch.no_grad():
-            t_s = torch.tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
-            v = self.critic(t_s)
-            return float(v.squeeze(0).item())
+        t_st = torch.tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
+        return float(self.critic(t_st).squeeze(0).item())
 
-    def update(
-        self,
-        states: np.ndarray,
-        act_moves: np.ndarray,
-        act_offloads: np.ndarray,
-        old_log_probs: np.ndarray,
-        returns: np.ndarray,
-        advantages: np.ndarray,
-        ppo_epochs: int = 5,
-        batch_size: int = 64
-    ):
-        """
-        # =========================================================================
-        # PURPOSE:
-        # Executes Centralized PPO (CPPO) updates under the CTCE paradigm.
-        #
-        # ARCHITECTURAL DISTINCTION:
-        # - Centralized Training & Centralized Execution (CTCE):
-        #   A single monolithic actor receives the entire global state s (dimension 40)
-        #   and directly outputs actions for ALL N=4 UAVs at the same time.
-        # - Advantage: Full global information awareness; zero coordination mismatch.
-        # - Limitation: Unrealistic for real-world swarms where individual UAVs cannot maintain
-        #   instantaneous zero-latency communication links to a central ground station.
-        #   Serves as an empirical performance upper-bound benchmark for MAPPO.
-        #
-        # MATHEMATICAL FORMULATION:
-        # 1. Joint Policy Factorization:
-        #    pi_theta(a | s) = prod_{j=1}^N pi_theta^{move}(a_{j,move} | s) * pi_theta^{offload}(a_{j,offload} | s)
-        #    log pi_theta(a | s) = sum_{j=1}^N [ log pi_theta^{move} + log pi_theta^{offload} ]
-        #
-        # 2. Probability Ratio:
-        #    r(theta) = exp( log pi_theta(a | s) - log pi_{theta_old}(a | s) )
-        #
-        # 3. Clipped Surrogate Joint Actor Objective:
-        #    L^{CLIP}(theta) = - E [ min( r(theta) hat{A}, clip(r(theta), 1 - eps, 1 + eps) hat{A} ) ]
-        #                      - c_ent * H(pi_theta)
-        #
-        # 4. Centralized Value Function Loss:
-        #    L^V(phi) = E [ ( V_phi(s) - R_target )^2 ]
-        # =========================================================================
-        """
-        t_states = torch.tensor(states, dtype=torch.float32, device=self.device)
-        t_act_moves = torch.tensor(act_moves, dtype=torch.float32, device=self.device)
-        t_act_offloads = torch.tensor(act_offloads, dtype=torch.int64, device=self.device)
-        t_old_lp = torch.tensor(old_log_probs, dtype=torch.float32, device=self.device)
-        t_returns = torch.tensor(returns, dtype=torch.float32, device=self.device)
-        t_adv = torch.tensor(advantages, dtype=torch.float32, device=self.device)
-        t_adv = (t_adv - t_adv.mean()) / (t_adv.std() + 1e-8)
+    @torch.no_grad()
+    def select_actions(
+        self, global_state: np.ndarray, deterministic: bool = False
+    ) -> Tuple[Dict[int, np.ndarray], np.ndarray, float]:
+        st_arr = np.asarray(global_state, dtype=np.float32)
+        if st_arr.shape[0] != self.state_dim:
+            raise ValueError(f"CPPO state_dim mismatch: expected {self.state_dim}, got {st_arr.shape[0]}.")
+        t_st = torch.tensor(st_arr, dtype=torch.float32, device=self.device).unsqueeze(0)
+        acts, lp = self.actor.sample_actions(t_st, deterministic=deterministic)
+        acts_np = acts.squeeze(0).cpu().numpy().astype(np.float32)
+        actions = {j: acts_np[j] for j in range(self.num_uavs)}
+        return actions, acts_np, float(lp.item())
 
-        self.actor.train()
-        self.critic.train()
+    def update(self, buffer: Optional[CPPORolloutBuffer] = None) -> Dict[str, float]:
+        buf = buffer if buffer is not None else self.buffer
+        T = len(buf)
+        if T == 0 or buf.advantages is None or buf.returns is None:
+            return {
+                "actor_loss": 0.0,
+                "critic_loss": 0.0,
+                "policy_loss": 0.0,
+                "value_loss": 0.0,
+                "explained_variance": 0.0,
+                "entropy": 0.0,
+                "approx_kl": 0.0,
+                "clip_fraction": 0.0,
+                "actor_grad_norm": 0.0,
+                "critic_grad_norm": 0.0,
+            }
 
-        num_samples = len(t_states)
-        indices = np.arange(num_samples)
+        st_t = torch.tensor(np.asarray(buf.states, dtype=np.float32), device=self.device)
+        acts_t = torch.tensor(np.asarray(buf.actions, dtype=np.float32), device=self.device)
+        old_lp_t = torch.tensor(np.asarray(buf.log_probs, dtype=np.float32), device=self.device)
 
-        for _ in range(ppo_epochs):
-            np.random.shuffle(indices)
-            for start in range(0, num_samples, batch_size):
-                end = start + batch_size
-                b_idx = indices[start:end]
+        adv_np = np.asarray(buf.advantages, dtype=np.float32)
+        ret_np = np.asarray(buf.returns, dtype=np.float32)
+        val_np = np.asarray(buf.values, dtype=np.float32)
+        var_y = float(np.var(ret_np))
+        explained_var = 0.0 if var_y < 1e-8 else float(1.0 - np.var(ret_np - val_np) / var_y)
 
-                new_lp, entropy = self.actor.evaluate_actions(
-                    t_states[b_idx], t_act_moves[b_idx], t_act_offloads[b_idx]
-                )
-                ratio = torch.exp(new_lp - t_old_lp[b_idx])
-                surr1 = ratio * t_adv[b_idx]
-                surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * t_adv[b_idx]
-                actor_loss = -torch.min(surr1, surr2).mean() - self.entropy_coef * entropy.mean()
+        if adv_np.size > 1:
+            adv_norm = (adv_np - adv_np.mean()) / (adv_np.std() + 1e-8)
+        else:
+            adv_norm = adv_np
+
+        adv_t = torch.tensor(adv_norm, dtype=torch.float32, device=self.device)
+        ret_t = torch.tensor(ret_np, dtype=torch.float32, device=self.device)
+
+        mb_size = max(1, min(self.batch_size, T))
+        actor_losses, critic_losses, entropies, kls, clips, a_gnorms, c_gnorms = [], [], [], [], [], [], []
+
+        for _ in range(self.ppo_epochs):
+            perm = np.random.permutation(T)
+            for start in range(0, T, mb_size):
+                idx = torch.tensor(perm[start : start + mb_size], dtype=torch.long, device=self.device)
+                new_lp, ent = self.actor.evaluate_actions(st_t[idx], acts_t[idx])
+                log_ratio = torch.clamp(new_lp - old_lp_t[idx], -20.0, 20.0)
+                ratio = torch.exp(log_ratio)
+
+                with torch.no_grad():
+                    kls.append(float(((ratio - 1.0) - log_ratio).mean().item()))
+                    clips.append(float(((ratio - 1.0).abs() > self.clip_epsilon).float().mean().item()))
+
+                surr1 = ratio * adv_t[idx]
+                surr2 = torch.clamp(ratio, 1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon) * adv_t[idx]
+                p_loss = -torch.min(surr1, surr2).mean()
+                total_a = p_loss - self.entropy_coef * ent.mean()
 
                 self.actor_opt.zero_grad()
-                actor_loss.backward()
-                nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+                total_a.backward()
+                a_gnorms.append(float(nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm).item()))
                 self.actor_opt.step()
 
-                val_pred = self.critic(t_states[b_idx]).squeeze(-1)
-                critic_loss = nn.functional.mse_loss(val_pred, t_returns[b_idx])
-
+                val_pred = self.critic(st_t[idx])
+                c_loss = 0.5 * ((val_pred - ret_t[idx]) ** 2).mean() * self.value_loss_coef
                 self.critic_opt.zero_grad()
-                critic_loss.backward()
-                nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+                c_loss.backward()
+                c_gnorms.append(float(nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm).item()))
                 self.critic_opt.step()
 
-    def save_checkpoint(self, path: str):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        torch.save({
-            "actor": self.actor.state_dict(),
-            "critic": self.critic.state_dict(),
-            "actor_opt": self.actor_opt.state_dict(),
-            "critic_opt": self.critic_opt.state_dict(),
-        }, path)
+                actor_losses.append(float(p_loss.item()))
+                critic_losses.append(float(c_loss.item()))
+                entropies.append(float(ent.mean().item()))
 
-    def load_checkpoint(self, path: str):
-        ckpt = torch.load(path, map_location=self.device)
-        self.actor.load_state_dict(ckpt["actor"])
-        self.critic.load_state_dict(ckpt["critic"])
-        if "actor_opt" in ckpt:
-            self.actor_opt.load_state_dict(ckpt["actor_opt"])
-        if "critic_opt" in ckpt:
-            self.critic_opt.load_state_dict(ckpt["critic_opt"])
+        buf.clear()
+        mean_a = float(np.mean(actor_losses)) if actor_losses else 0.0
+        mean_c = float(np.mean(critic_losses)) if critic_losses else 0.0
+        return {
+            "actor_loss": mean_a,
+            "critic_loss": mean_c,
+            "policy_loss": mean_a,
+            "value_loss": mean_c,
+            "explained_variance": explained_var,
+            "entropy": float(np.mean(entropies)) if entropies else 0.0,
+            "approx_kl": float(np.mean(kls)) if kls else 0.0,
+            "clip_fraction": float(np.mean(clips)) if clips else 0.0,
+            "actor_grad_norm": float(np.mean(a_gnorms)) if a_gnorms else 0.0,
+            "critic_grad_norm": float(np.mean(c_gnorms)) if c_gnorms else 0.0,
+        }
+
+    def save_checkpoint(self, path: str, extra_metadata: Optional[Dict[str, Any]] = None) -> None:
+        DeviceManager.safe_save_checkpoint(
+            {
+                "schema_version": NAV_SCHEMA_VERSION,
+                "algorithm": self.algorithm_name,
+                "state_dim": int(self.state_dim),
+                "num_uavs": int(self.num_uavs),
+                "hidden_dim": int(self.hidden_dim),
+                "critic_hidden_dim": int(self.critic_hidden_dim),
+                "action_dim": 3,
+                "has_path_context": False,
+                "actor_state_dict": self.actor.state_dict(),
+                "critic_state_dict": self.critic.state_dict(),
+                "extra_metadata": extra_metadata or {},
+            },
+            path,
+        )
+
+    def load_checkpoint(self, path: str, actor_only: bool = False) -> Dict[str, Any]:
+        ckpt = DeviceManager.safe_load_checkpoint(path, self.device)
+        if not isinstance(ckpt, dict) or ckpt.get("schema_version") != NAV_SCHEMA_VERSION:
+            raise IncompatibleCheckpointError(f"Checkpoint '{path}' does not match navigation-only schema.")
+        if ckpt.get("algorithm") != self.algorithm_name:
+            raise IncompatibleCheckpointError(
+                f"Checkpoint '{path}' is for {ckpt.get('algorithm')!r}, expected {self.algorithm_name!r}."
+            )
+        if ckpt.get("state_dim") != self.state_dim or ckpt.get("num_uavs") != self.num_uavs or ckpt.get("hidden_dim") != self.hidden_dim:
+            raise IncompatibleCheckpointError(
+                f"Incompatible CPPO checkpoint '{path}': state_dim={ckpt.get('state_dim')}, "
+                f"num_uavs={ckpt.get('num_uavs')}, hidden_dim={ckpt.get('hidden_dim')}."
+            )
+        self.actor.load_state_dict(ckpt["actor_state_dict"], strict=True)
+        if not actor_only and "critic_state_dict" in ckpt:
+            self.critic.load_state_dict(ckpt["critic_state_dict"], strict=True)
+        return ckpt

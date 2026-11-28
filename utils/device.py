@@ -157,5 +157,23 @@ class DeviceManager:
 
     @staticmethod
     def safe_load_checkpoint(path: str, device: torch.device) -> Dict[str, Any]:
-        """Loads checkpoint mapped directly to the target device."""
-        return torch.load(path, map_location=device)
+        """Loads checkpoint mapped directly to the target device cleanly on PyTorch >=2.6."""
+        try:
+            return torch.load(path, map_location=device, weights_only=False)
+        except TypeError:
+            return torch.load(path, map_location=device)
+
+
+def set_global_seeds(seed: int, deterministic_torch: bool = False) -> None:
+    """Seeds Python random, NumPy, and PyTorch RNGs deterministically."""
+    import random
+    import numpy as np
+
+    seed_int = int(seed)
+    random.seed(seed_int)
+    np.random.seed(seed_int)
+    torch.manual_seed(seed_int)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed_int)
+    if deterministic_torch and hasattr(torch, "use_deterministic_algorithms"):
+        torch.use_deterministic_algorithms(True, warn_only=True)

@@ -1,150 +1,180 @@
-"""
-Unified Observation Builder and Architectural Schema for Multi-UAV Systems.
-Single source of truth for observation vector construction, feature ordering,
-normalization constants, and decoupled navigation/offloading stream indices.
+"""Unified Navigation-Only Observation & Centralized State Builder.
 
-Canonical 22-Dimensional Feature Schema per UAV:
-------------------------------------------------------------------------------------------
-Index      | Feature Description                     | Units / Range     | Normalization
-------------------------------------------------------------------------------------------
-obs[0:3]   | 3D Position Coordinates (x, y, z)       | meters [0, 200]   | / 200.0 m (Airspace bound)
-obs[3:6]   | 3D Flight Velocity (vx, vy, vz)         | m/s [-15, 15]     | / 15.0 m/s (v_max)
-obs[6:9]   | Relative Vector to Station (dx, dy, dz) | meters [-200, 200]| / 200.0 m
-obs[9]     | Euclidean Distance to Station (d_s)     | meters [0, 283]   | / 200.0 m
-obs[10]    | Computational Task CPU Cycles           | cycles [0, 1.5e9] | / 1.5e9 cycles
-obs[11]    | Computational Task Data Size            | bits [0, 3e6]     | / 3.0e6 bits
-obs[12]    | Computational Task Latency Deadline     | seconds [0, 3]    | / 3.0 s
-obs[13]    | Wireless Channel Rate to Edge Server    | bps [0, 1e8]      | / 1.0e8 bps (100 Mbps)
-obs[14:17] | Relative Distances to Peer UAVs (x3)    | meters [0, 200]   | / 200.0 m
-obs[17:19] | 2D Direction Vector to Closest Obstacle | unit vector       | towards center [dx/d, dy/d]
-obs[19]    | Distance to Closest Obstacle Surface    | meters [-50, 50]  | / 50.0 m (clipped [-1, 1])
-obs[20:22] | 2D Obstacle Clearance Tangent Vector    | unit vector [0, 1]| lateral detour direction [tx, ty]
-------------------------------------------------------------------------------------------
-Total dimension: 3 + 3 + 3 + 1 + 3 + 1 + 3 + 3 + 2 = 22 floats.
+Implements programmatic observation and global state schemas with:
+- Pure 3D navigation features only (zero MEC/offloading dependencies)
+- True 3D finite-height obstacle geometry and local sensing radius masking
+- Explicit separation between pure RL observations (no planner leakage) and
+  HPA*/A*-guided observations (waypoints, path deviation, progress, reference)
+- Complete centralized critic fleet state including coarse 3D map occupancy
 """
 
+from dataclasses import dataclass
 import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
-from typing import List, Tuple, Dict, Any, Optional
 
-# =============================================================================
-# AUTHORITATIVE ARCHITECTURAL CONSTANTS & FEATURE INDICES
-# =============================================================================
-OBS_DIM: int = 22
+from env.geometry import (
+    compute_min_obstacle_clearance_3d,
+    is_point_valid_3d,
+    normalize_obstacles,
+    obstacle_surface_distance_and_vector_3d,
+    parse_obstacle,
+)
 
-# Feature Slices and Indices
-OBS_POS_SLICE = slice(0, 3)
-OBS_VEL_SLICE = slice(3, 6)
-OBS_STATION_VEC_SLICE = slice(6, 9)
-OBS_STATION_DIST_IDX = 9
-OBS_TASK_CYCLES_IDX = 10
-OBS_TASK_DATA_IDX = 11
-OBS_TASK_DEADLINE_IDX = 12
-OBS_TASK_SLICE = slice(10, 13)
-OBS_CHANNEL_RATE_IDX = 13
-OBS_PEER_DISTS_SLICE = slice(14, 17)
-OBS_OBSTACLE_SLICE = slice(17, 20)
-OBS_TANGENT_SLICE = slice(20, 22)
-
-# Two-Stream Decoupled Architecture Slices
-# Navigation Stream: Spatial kinematics, station vector/distance, peer distances, obstacle vector/distance, clearance tangent
-NAV_FEATURE_INDICES: List[int] = list(range(0, 10)) + list(range(14, 22))
-NAV_DIM: int = len(NAV_FEATURE_INDICES)  # Exactly 18 dimensions
-
-# Offloading Stream: Spatial coordinates, task attributes, wireless channel rate, peer distances
-OFFLOAD_FEATURE_INDICES: List[int] = list(range(0, 3)) + list(range(10, 17))
-OFFLOAD_DIM: int = len(OFFLOAD_FEATURE_INDICES)  # Exactly 10 dimensions
-
-# Centralized Critic Global State per UAV: pos (3), vel (3), station_dist (1), task (3)
-STATE_DIM_PER_UAV: int = 13
+NAV_SCHEMA_VERSION: str = "nav_only_v1"
 
 
-def compute_data_rate_to_edge(
-    pos: np.ndarray,
-    edge_pos: np.ndarray,
-    bandwidth: float = 20e6,
-    tx_power: float = 0.1,
-    noise_power_dbm: float = -100.0,
-    beta_0_db: float = -30.0,
-    num_concurrent: int = 1
-) -> float:
-    """Computes free-space RF data rate to Ground Edge Server in bps using Shannon channel model."""
-    dist = max(1.0, float(np.linalg.norm(pos - edge_pos)))
-    beta_0 = 10.0 ** (beta_0_db / 10.0)
-    channel_gain = beta_0 / (dist ** 2)
-    noise_w = (10.0 ** (noise_power_dbm / 10.0)) * 1e-3
-    snr = (tx_power * channel_gain) / max(1e-15, noise_w)
-    effective_bw = bandwidth / max(1, num_concurrent)
-    rate = effective_bw * np.log2(1.0 + snr)
-    return float(rate)
+@dataclass(frozen=True)
+class NavigationObservationSpec:
+    """Programmatic schema deriving actor observation and centralized critic dimensions."""
+
+    num_uavs: int = 4
+    has_path_context: bool = False
+    num_waypoints_k: int = 3
+    max_sensed_obstacles: int = 3
+    sensing_radius: float = 25.0
+    bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0)
+    v_max: float = 15.0
+    delta_t: float = 1.0
+    d_safe: float = 8.0
+    coarse_map_shape: Tuple[int, int, int] = (4, 4, 2)
+    schema_version: str = NAV_SCHEMA_VERSION
+
+    def __post_init__(self):
+        if self.num_uavs < 1:
+            raise ValueError(f"num_uavs must be >= 1, got {self.num_uavs}")
+
+    @property
+    def base_obs_dim(self) -> int:
+        # pos(3) + vel(3) + goal_rel(3) + goal_dist(1) + arrived(1) + time_rem(1)
+        # + local_obs(5*M) + local_tangent(2) + local_peers(8*(N-1))
+        return 14 + 5 * self.max_sensed_obstacles + 8 * max(0, self.num_uavs - 1)
+
+    @property
+    def path_obs_dim(self) -> int:
+        if not self.has_path_context:
+            return 0
+        # waypoints(3*K) + path_dev(1) + path_prog(1) + path_valid(1) + ref_disp(3)
+        return 3 * self.num_waypoints_k + 6
+
+    @property
+    def obs_dim(self) -> int:
+        return self.base_obs_dim + self.path_obs_dim
+
+    @property
+    def per_uav_state_dim(self) -> int:
+        # pos(3) + vel(3) + goal(3) + goal_rel(3) + goal_dist(1)
+        # + arrived(1) + collided(1) + min_clear(1) + nearest_obs_vec(3)
+        base = 19
+        return base + self.path_obs_dim
+
+    @property
+    def num_pairs(self) -> int:
+        return (self.num_uavs * max(0, self.num_uavs - 1)) // 2
+
+    @property
+    def map_encoding_dim(self) -> int:
+        gx, gy, gz = self.coarse_map_shape
+        return int(gx * gy * gz)
+
+    @property
+    def critic_state_dim(self) -> int:
+        # per_uav * N + time_rem(1) + pair_dists + pair_risks + coarse_map
+        return self.num_uavs * self.per_uav_state_dim + 1 + 2 * self.num_pairs + self.map_encoding_dim
+
+    def to_metadata(self) -> Dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "num_uavs": self.num_uavs,
+            "has_path_context": self.has_path_context,
+            "num_waypoints_k": self.num_waypoints_k,
+            "max_sensed_obstacles": self.max_sensed_obstacles,
+            "sensing_radius": float(self.sensing_radius),
+            "bounds": list(self.bounds),
+            "v_max": float(self.v_max),
+            "delta_t": float(self.delta_t),
+            "d_safe": float(self.d_safe),
+            "coarse_map_shape": list(self.coarse_map_shape),
+            "obs_dim": self.obs_dim,
+            "critic_state_dim": self.critic_state_dim,
+        }
+
+
+def compute_coarse_obstacle_grid(
+    obstacles: Sequence[Any],
+    bounds: Tuple[float, float, float, float, float, float],
+    grid_shape: Tuple[int, int, int] = (4, 4, 2),
+    margin: float = 2.0,
+) -> np.ndarray:
+    """Computes a fixed-size 3D occupancy density encoding of static obstacles for the centralized critic."""
+    nx, ny, nz = grid_shape
+    x0, x1, y0, y1, z0, z1 = bounds
+    dx = (x1 - x0) / nx
+    dy = (y1 - y0) / ny
+    dz = (z1 - z0) / nz
+    norm_obs = normalize_obstacles(obstacles)
+    out = np.zeros((nx, ny, nz), dtype=np.float32)
+
+    if not norm_obs:
+        return out.reshape(-1)
+
+    for ix in range(nx):
+        cx0 = x0 + (ix + 0.5) * dx
+        for iy in range(ny):
+            cy0 = y0 + (iy + 0.5) * dy
+            for iz in range(nz):
+                cz0 = z0 + (iz + 0.5) * dz
+                # Sample 2x2x2 sub-points inside the cell to measure volumetric occupancy fraction
+                hits = 0
+                for sx in (-0.25, 0.25):
+                    for sy in (-0.25, 0.25):
+                        for sz in (-0.25, 0.25):
+                            pt = (cx0 + sx * dx, cy0 + sy * dy, cz0 + sz * dz)
+                            if not is_point_valid_3d(pt, norm_obs, bounds=bounds, margin=margin):
+                                hits += 1
+                out[ix, iy, iz] = hits / 8.0
+    return out.reshape(-1)
 
 
 def compute_obstacle_clearance_tangent(
     pos: np.ndarray,
-    station_pos: np.ndarray,
-    obstacles: List[Any],
-    max_influence_dist: float = 25.0
+    goal_pos: np.ndarray,
+    obstacles: Sequence[Any],
+    max_influence_dist: float = 25.0,
 ) -> np.ndarray:
-    """
-    Computes an explicit 2D unit tangent clearance vector around the nearest obstacle
-    in the direction of the shortest and safest lateral bypass toward the target station.
-
-    Bidirectional Detour Geometry:
-        - Let r_vec be the unit vector from UAV to obstacle center in XY plane.
-        - Let u_goal be the unit vector from UAV toward the target station in XY plane.
-        - The 2D cross product: cross = u_goal_x * r_vec_y - u_goal_y * r_vec_x
-          * cross > 0: obstacle is to the LEFT of the flight path -> steer RIGHT (-tangent)
-          * cross < 0: obstacle is to the RIGHT of the flight path -> steer LEFT (+tangent)
-          * cross == 0: obstacle directly blocks flight path -> tie-break to steer right
-        - Invariance conditions:
-          * Obstacle behind flight path (u_goal . r_vec <= 0.0) -> return [0, 0]
-          * UAV altitude cleanly above obstacle top (z > height + 5.0m) -> return [0, 0]
-          * UAV surface distance > max_influence_dist (default 25.0m) -> return [0, 0]
-
-    Returns:
-        np.ndarray of shape (2,) with float32 values. Norm is strictly bounded in [0.0, 1.0].
-    """
+    """Computes 2D unit tangent clearance vector around the nearest 3D-relevant obstacle."""
     px = float(pos[0])
     py = float(pos[1])
     pos_z = float(pos[2]) if len(pos) > 2 else 50.0
-    sx = float(station_pos[0])
-    sy = float(station_pos[1])
+    sx = float(goal_pos[0])
+    sy = float(goal_pos[1])
 
     min_d_surf = float("inf")
-    closest_obs_info = None
+    closest_obs = None
+    closest_dxy = 0.0
 
-    for obs in obstacles:
-        if isinstance(obs, dict):
-            if obs.get("type") == "sphere":
-                cx, cy, cz, r = float(obs["cx"]), float(obs["cy"]), float(obs["cz"]), float(obs["radius"])
-                h = cz + r
-            else:
-                cx, cy, r, h = float(obs["cx"]), float(obs["cy"]), float(obs["radius"]), float(obs["height"])
-        else:
-            cx, cy, r, h = float(obs[0]), float(obs[1]), float(obs[2]), float(obs[3])
+    for raw_obs in obstacles:
+        if isinstance(raw_obs, dict) and raw_obs.get("enabled") is False:
+            continue
+        obs = parse_obstacle(raw_obs)
+        d_3d_surf, _ = obstacle_surface_distance_and_vector_3d(
+            np.array([px, py, pos_z], dtype=np.float32), obs, margin=0.0
+        )
+        if d_3d_surf < min_d_surf:
+            min_d_surf = d_3d_surf
+            closest_obs = obs
+            closest_dxy = math.hypot(px - obs.cx, py - obs.cy)
 
-        d_xy = math.hypot(px - cx, py - cy)
-        d_surf = d_xy - r
-
-        if d_surf < min_d_surf:
-            min_d_surf = d_surf
-            closest_obs_info = (cx, cy, r, h, d_xy, d_surf)
-
-    if closest_obs_info is None or min_d_surf > max_influence_dist:
+    if closest_obs is None or min_d_surf > max_influence_dist:
         return np.zeros(2, dtype=np.float32)
 
-    cx, cy, r, h, d_xy, d_surf = closest_obs_info
-
-    # If UAV flies cleanly above obstacle altitude (+ margin), no horizontal detour needed
-    if pos_z > (h + 5.0):
+    if closest_obs.kind == "cylinder" and (pos_z > (closest_obs.z_max + 5.0) or pos_z < (closest_obs.z_min - 5.0)):
         return np.zeros(2, dtype=np.float32)
 
-    # Unit vector from UAV to obstacle center
-    inv_d_xy = 1.0 / max(1e-6, d_xy)
-    rx = (cx - px) * inv_d_xy
-    ry = (cy - py) * inv_d_xy
+    inv_dxy = 1.0 / max(1e-6, closest_dxy)
+    rx = (closest_obs.cx - px) * inv_dxy
+    ry = (closest_obs.cy - py) * inv_dxy
 
-    # Unit vector from UAV toward station
     gx = sx - px
     gy = sy - py
     d_goal = math.hypot(gx, gy)
@@ -153,17 +183,11 @@ def compute_obstacle_clearance_tangent(
     ugx = gx / d_goal
     ugy = gy / d_goal
 
-    # If obstacle is behind the UAV flight path (u_goal . r_vec <= 0.0), no detour needed
     if (ugx * rx + ugy * ry) <= 0.0:
         return np.zeros(2, dtype=np.float32)
 
-    # 2D cross product: u_goal_x * r_y - u_goal_y * r_x
     cross = ugx * ry - ugy * rx
-    # cross >= 0 => obstacle to the left => steer right (-tangent)
-    # cross < 0 => obstacle to the right => steer left (+tangent)
     sign = -1.0 if cross >= 0.0 else 1.0
-
-    # Perpendicular tangent to r_vec: [-r_y, r_x]
     tx = sign * (-ry)
     ty = sign * rx
     norm = math.hypot(tx, ty)
@@ -172,137 +196,262 @@ def compute_obstacle_clearance_tangent(
     return np.zeros(2, dtype=np.float32)
 
 
-def build_single_uav_obs(
+def compute_path_deviation_and_remaining(
     pos: np.ndarray,
-    vel: np.ndarray,
-    station_pos: np.ndarray,
-    edge_pos: np.ndarray,
-    obstacles: List[Any],
-    task_features: Optional[Tuple[float, float, float]] = None,
-    peer_positions: Optional[List[np.ndarray]] = None,
-    comm_model: Optional[Any] = None,
-    v_max: float = 15.0,
-    airspace_bound: float = 200.0,
-    num_peers_expected: int = 3
+    waypoints: Sequence[np.ndarray],
+    active_wp_idx: int = 0,
+) -> Tuple[float, float]:
+    """Computes minimum 3D distance from pos to planned polyline and remaining distance to goal."""
+    if not waypoints or len(waypoints) < 2:
+        return 0.0, 0.0
+
+    pos_arr = np.asarray(pos, dtype=np.float32)
+    min_dist = float("inf")
+    best_seg_idx = 0
+    best_proj_pt = np.asarray(waypoints[0], dtype=np.float32)
+
+    for i in range(len(waypoints) - 1):
+        a = np.asarray(waypoints[i], dtype=np.float32)
+        b = np.asarray(waypoints[i + 1], dtype=np.float32)
+        d = b - a
+        dd = float(np.dot(d, d))
+        t = float(np.clip(np.dot(pos_arr - a, d) / max(dd, 1e-8), 0.0, 1.0))
+        proj = a + t * d
+        dist = float(np.linalg.norm(pos_arr - proj))
+        if dist < min_dist:
+            min_dist = dist
+            best_seg_idx = i
+            best_proj_pt = proj
+
+    rem = float(np.linalg.norm(np.asarray(waypoints[best_seg_idx + 1], dtype=np.float32) - best_proj_pt))
+    for i in range(best_seg_idx + 1, len(waypoints) - 1):
+        a = np.asarray(waypoints[i], dtype=np.float32)
+        b = np.asarray(waypoints[i + 1], dtype=np.float32)
+        rem += float(np.linalg.norm(b - a))
+    return float(min_dist), float(rem + min_dist)
+
+
+def build_navigation_uav_obs(
+    spec: NavigationObservationSpec,
+    uav_id: int,
+    positions: Dict[int, np.ndarray],
+    velocities: Dict[int, np.ndarray],
+    goal_pos: np.ndarray,
+    obstacles: Sequence[Any],
+    arrived: bool,
+    remaining_time_frac: float,
+    waypoints: Optional[Sequence[np.ndarray]] = None,
+    active_wp_idx: int = 0,
+    ref_disp: Optional[np.ndarray] = None,
+    path_valid: bool = False,
+    peer_alive: Optional[Dict[int, bool]] = None,
 ) -> np.ndarray:
-    """
-    Constructs the canonical 22-dimensional observation vector for a single UAV.
+    """Builds strictly local 3D navigation observation for one UAV."""
+    x0, x1, y0, y1, z0, z1 = spec.bounds
+    spans = np.array([max(1.0, x1 - x0), max(1.0, y1 - y0), max(1.0, z1 - z0)], dtype=np.float32)
+    lo = np.array([x0, y0, z0], dtype=np.float32)
+    max_span = float(max(spans))
+    max_disp = max(1e-4, spec.v_max * spec.delta_t)
 
-    Parameters:
-        pos: (3,) array of UAV coordinates [x, y, z] in meters.
-        vel: (3,) array of UAV velocity [vx, vy, vz] in m/s.
-        station_pos: (3,) array of destination station coordinates in meters.
-        edge_pos: (3,) array of Ground Edge Server coordinates in meters.
-        obstacles: List of cylindrical obstacle specs (cx, cy, radius, height) or dicts.
-        task_features: Optional (cycles, data_size, deadline). If None, defaults to [0.0, 0.0, 0.0].
-        peer_positions: Optional list of other UAV positions (each shape (3,)).
-        comm_model: Optional wireless channel model instance. If None, computes analytical free-space rate.
-        v_max: Maximum physical flight speed (m/s).
-        airspace_bound: Maximum horizontal airspace dimension for normalization (meters).
-        num_peers_expected: Number of peer distance features (default: 3 for N=4 fleet).
+    pos = np.asarray(positions[uav_id], dtype=np.float32)
+    vel = np.asarray(velocities[uav_id], dtype=np.float32)
+    goal_pos = np.asarray(goal_pos, dtype=np.float32)
 
-    Returns:
-        np.ndarray of shape (22,) with dtype float32.
-    """
-    pos = np.asarray(pos, dtype=np.float32)
-    vel = np.asarray(vel, dtype=np.float32)
-    station_pos = np.asarray(station_pos, dtype=np.float32)
-    edge_pos = np.asarray(edge_pos, dtype=np.float32)
+    pos_norm = (pos - lo) / spans
+    vel_norm = vel / max(1e-4, spec.v_max)
+    goal_rel = (goal_pos - pos) / max_span
+    goal_dist = np.array([float(np.linalg.norm(goal_pos - pos)) / max_span], dtype=np.float32)
+    meta_flags = np.array([1.0 if arrived else 0.0, float(np.clip(remaining_time_frac, 0.0, 1.0))], dtype=np.float32)
 
-    # 1. Kinematics (6 floats)
-    p_norm = pos / airspace_bound
-    v_norm = vel / v_max
+    # Local 3D obstacles strictly bounded by sensing_radius
+    sensed_obs: List[Tuple[float, np.ndarray]] = []
+    for raw_obs in obstacles:
+        if isinstance(raw_obs, dict) and raw_obs.get("enabled") is False:
+            continue
+        d_3d, vec_surf = obstacle_surface_distance_and_vector_3d(pos, raw_obs, margin=0.0)
+        if d_3d <= spec.sensing_radius:
+            sensed_obs.append((d_3d, vec_surf))
+    sensed_obs.sort(key=lambda item: item[0])
 
-    # 2. Target Station Vector and Distance (4 floats)
-    vec_s = station_pos - pos
-    d_s = float(np.linalg.norm(vec_s))
-    vec_s_norm = vec_s / airspace_bound
-    d_s_norm = np.array([d_s / airspace_bound], dtype=np.float32)
-
-    # 3. Computational Task Features (3 floats)
-    if task_features is not None:
-        cycles, data_size, deadline = task_features
-        t_feat = np.array([
-            cycles / 1.5e9,
-            data_size / 3.0e6,
-            deadline / 3.0
-        ], dtype=np.float32)
-    else:
-        t_feat = np.zeros(3, dtype=np.float32)
-
-    # 4. Wireless Channel to Ground Edge Server (1 float)
-    d_edge = float(np.linalg.norm(pos - edge_pos))
-    if comm_model is not None and hasattr(comm_model, "data_rate"):
-        rate_bps = comm_model.data_rate(d_edge)
-    else:
-        rate_bps = compute_data_rate_to_edge(pos, edge_pos)
-    ch_feat = np.array([rate_bps / 1.0e8], dtype=np.float32)
-
-    # 5. Relative Swarm Peer Distances (num_peers_expected floats)
-    peer_dists = []
-    if peer_positions is not None and len(peer_positions) > 0:
-        for p_k in peer_positions:
-            d_p = float(np.linalg.norm(pos - np.asarray(p_k, dtype=np.float32)))
-            peer_dists.append(d_p / airspace_bound)
-    while len(peer_dists) < num_peers_expected:
-        peer_dists.append(1.0)
-    peer_feat = np.array(peer_dists[:num_peers_expected], dtype=np.float32)
-
-    # 6. Closest Obstacle Direction and Surface Clearance (3 floats)
-    px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
-    min_obs_d = float("inf")
-    cdx, cdy = 0.0, 0.0
-
-    for obs in obstacles:
-        if isinstance(obs, dict):
-            if obs.get("type") == "sphere":
-                cx, cy, cz, r = float(obs["cx"]), float(obs["cy"]), float(obs["cz"]), float(obs["radius"])
-                dx = cx - px
-                dy = cy - py
-                dz = cz - pz
-                d_3d = math.sqrt(dx * dx + dy * dy + dz * dz)
-                d_surf = d_3d - r
-                if d_surf < min_obs_d:
-                    min_obs_d = d_surf
-                    d_xy = math.hypot(dx, dy)
-                    if d_xy > 1e-4:
-                        cdx, cdy = dx / d_xy, dy / d_xy
-                    else:
-                        cdx, cdy = 0.0, 0.0
-                continue
-            else:
-                cx, cy, r = float(obs["cx"]), float(obs["cy"]), float(obs["radius"])
+    obs_feats = []
+    for m in range(spec.max_sensed_obstacles):
+        if m < len(sensed_obs):
+            d_3d, vec_surf = sensed_obs[m]
+            v_norm = vec_surf / max(1e-4, spec.sensing_radius)
+            d_norm = float(np.clip(d_3d / max(1e-4, spec.sensing_radius), -1.0, 1.0))
+            obs_feats.extend([float(v_norm[0]), float(v_norm[1]), float(v_norm[2]), d_norm, 1.0])
         else:
-            cx, cy, r = float(obs[0]), float(obs[1]), float(obs[2])
+            obs_feats.extend([0.0, 0.0, 0.0, 1.0, 0.0])
+    obs_feat_arr = np.array(obs_feats, dtype=np.float32)
 
-        dx = cx - px
-        dy = cy - py
-        d_xy = math.hypot(dx, dy)
-        d_surf = d_xy - r
-        if d_surf < min_obs_d:
-            min_obs_d = d_surf
-            if d_xy > 1e-4:
-                cdx, cdy = dx / d_xy, dy / d_xy
-            else:
-                cdx, cdy = 0.0, 0.0
+    tangent_feat = (
+        compute_obstacle_clearance_tangent(pos, goal_pos, obstacles, max_influence_dist=spec.sensing_radius)
+        if sensed_obs
+        else np.zeros(2, dtype=np.float32)
+    )
 
-    surf_dist_norm = float(min(1.0, max(-1.0, min_obs_d / 50.0)))
-    obs_feat = np.array([cdx, cdy, surf_dist_norm], dtype=np.float32)
+    # Local peer UAVs strictly masked outside sensing_radius
+    peer_feats = []
+    for offset in range(1, spec.num_uavs):
+        pid = (uav_id + offset) % spec.num_uavs
+        alive = True if peer_alive is None else bool(peer_alive.get(pid, True))
+        p_peer = np.asarray(positions[pid], dtype=np.float32)
+        v_peer = np.asarray(velocities[pid], dtype=np.float32)
+        rel_p = p_peer - pos
+        d_peer = float(np.linalg.norm(rel_p))
+        if alive and d_peer <= spec.sensing_radius:
+            rel_p_norm = rel_p / max(1e-4, spec.sensing_radius)
+            rel_v_norm = (v_peer - vel) / max(1e-4, spec.v_max)
+            risk = float(np.clip((2.0 * spec.d_safe - d_peer) / max(1e-4, 2.0 * spec.d_safe), 0.0, 1.0))
+            peer_feats.extend([
+                float(rel_p_norm[0]), float(rel_p_norm[1]), float(rel_p_norm[2]),
+                float(rel_v_norm[0]), float(rel_v_norm[1]), float(rel_v_norm[2]),
+                risk,
+                1.0,
+            ])
+        else:
+            peer_feats.extend([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    peer_arr = np.array(peer_feats, dtype=np.float32)
 
-    # 7. Obstacle Clearance Tangent Vector (2 floats)
-    tangent_feat = compute_obstacle_clearance_tangent(pos, station_pos, obstacles)
+    chunks = [pos_norm, vel_norm, goal_rel, goal_dist, meta_flags, obs_feat_arr, tangent_feat, peer_arr]
 
-    obs_vec = np.concatenate([
-        p_norm,
-        v_norm,
-        vec_s_norm,
-        d_s_norm,
-        t_feat,
-        ch_feat,
-        peer_feat,
-        obs_feat,
-        tangent_feat
-    ]).astype(np.float32)
+    if spec.has_path_context:
+        wp_offsets = []
+        if path_valid and waypoints and len(waypoints) >= 2:
+            for k in range(spec.num_waypoints_k):
+                w_idx = min(active_wp_idx + k, len(waypoints) - 1)
+                wp_k = np.asarray(waypoints[w_idx], dtype=np.float32)
+                wp_offsets.append((wp_k - pos) / max_span)
+            dev_m, _ = compute_path_deviation_and_remaining(pos, waypoints, active_wp_idx)
+            p_dev = dev_m / max_span
+            p_prog = float(active_wp_idx) / float(max(1, len(waypoints) - 1))
+            pv = 1.0
+        else:
+            for _ in range(spec.num_waypoints_k):
+                wp_offsets.append(np.zeros(3, dtype=np.float32))
+            p_dev = 0.0
+            p_prog = 0.0
+            pv = 0.0
 
-    assert obs_vec.shape == (OBS_DIM,), f"Observation vector shape mismatch: expected ({OBS_DIM},), got {obs_vec.shape}"
+        ref_arr = np.zeros(3, dtype=np.float32) if ref_disp is None else np.asarray(ref_disp, dtype=np.float32)
+        chunks.extend([
+            np.concatenate(wp_offsets).astype(np.float32),
+            np.array([p_dev, p_prog, pv], dtype=np.float32),
+            (ref_arr / max_disp).astype(np.float32),
+        ])
+
+    obs_vec = np.concatenate(chunks).astype(np.float32)
+    assert obs_vec.shape == (spec.obs_dim,), f"Expected obs_dim={spec.obs_dim}, got {obs_vec.shape}"
     return obs_vec
+
+
+def build_navigation_global_state(
+    spec: NavigationObservationSpec,
+    positions: Dict[int, np.ndarray],
+    velocities: Dict[int, np.ndarray],
+    goals: Dict[int, np.ndarray],
+    obstacles: Sequence[Any],
+    arrived_map: Dict[int, bool],
+    collided_map: Dict[int, bool],
+    remaining_time_frac: float,
+    coarse_map_vec: Optional[np.ndarray] = None,
+    waypoints_map: Optional[Dict[int, Sequence[np.ndarray]]] = None,
+    active_wp_map: Optional[Dict[int, int]] = None,
+    ref_disps: Optional[Dict[int, np.ndarray]] = None,
+    path_valid_map: Optional[Dict[int, bool]] = None,
+) -> np.ndarray:
+    """Builds complete centralized critic fleet state for training-only value estimation."""
+    x0, x1, y0, y1, z0, z1 = spec.bounds
+    spans = np.array([max(1.0, x1 - x0), max(1.0, y1 - y0), max(1.0, z1 - z0)], dtype=np.float32)
+    lo = np.array([x0, y0, z0], dtype=np.float32)
+    max_span = float(max(spans))
+    max_disp = max(1e-4, spec.v_max * spec.delta_t)
+    norm_obs = normalize_obstacles(obstacles)
+
+    parts: List[np.ndarray] = []
+    for j in range(spec.num_uavs):
+        pos = np.asarray(positions[j], dtype=np.float32)
+        vel = np.asarray(velocities[j], dtype=np.float32)
+        goal = np.asarray(goals[j], dtype=np.float32)
+
+        pos_norm = (pos - lo) / spans
+        vel_norm = vel / max(1e-4, spec.v_max)
+        goal_norm = (goal - lo) / spans
+        goal_rel = (goal - pos) / max_span
+        goal_dist = np.array([float(np.linalg.norm(goal - pos)) / max_span], dtype=np.float32)
+        flags = np.array(
+            [1.0 if arrived_map.get(j, False) else 0.0, 1.0 if collided_map.get(j, False) else 0.0],
+            dtype=np.float32,
+        )
+
+        # True 3D nearest obstacle vector & clearance for critic
+        min_clear = 50.0
+        nearest_vec = np.zeros(3, dtype=np.float32)
+        for obs in norm_obs:
+            d_surf, vec_s = obstacle_surface_distance_and_vector_3d(pos, obs, margin=0.0)
+            if d_surf < min_clear:
+                min_clear = d_surf
+                nearest_vec = vec_s
+        obs_summary = np.array(
+            [
+                float(np.clip(min_clear / 50.0, -1.0, 1.0)),
+                float(np.clip(nearest_vec[0] / 50.0, -1.0, 1.0)),
+                float(np.clip(nearest_vec[1] / 50.0, -1.0, 1.0)),
+                float(np.clip(nearest_vec[2] / 50.0, -1.0, 1.0)),
+            ],
+            dtype=np.float32,
+        )
+
+        parts.extend([pos_norm, vel_norm, goal_norm, goal_rel, goal_dist, flags, obs_summary])
+
+        if spec.has_path_context:
+            wps = [] if waypoints_map is None else waypoints_map.get(j, [])
+            w_idx = 0 if active_wp_map is None else int(active_wp_map.get(j, 0))
+            pv = False if path_valid_map is None else bool(path_valid_map.get(j, False))
+            ref_d = np.zeros(3, dtype=np.float32) if ref_disps is None else np.asarray(ref_disps.get(j, np.zeros(3)), dtype=np.float32)
+
+            wp_offsets = []
+            if pv and wps and len(wps) >= 2:
+                for k in range(spec.num_waypoints_k):
+                    idx = min(w_idx + k, len(wps) - 1)
+                    wp_offsets.append((np.asarray(wps[idx], dtype=np.float32) - pos) / max_span)
+                dev_m, _ = compute_path_deviation_and_remaining(pos, wps, w_idx)
+                p_dev = dev_m / max_span
+                p_prog = float(w_idx) / float(max(1, len(wps) - 1))
+                p_flag = 1.0
+            else:
+                for _ in range(spec.num_waypoints_k):
+                    wp_offsets.append(np.zeros(3, dtype=np.float32))
+                p_dev = 0.0
+                p_prog = 0.0
+                p_flag = 0.0
+
+            parts.extend([
+                np.concatenate(wp_offsets).astype(np.float32),
+                np.array([p_dev, p_prog, p_flag], dtype=np.float32),
+                (ref_d / max_disp).astype(np.float32),
+            ])
+
+    # Global time, pairwise separations, and coarse 3D map occupancy
+    parts.append(np.array([float(np.clip(remaining_time_frac, 0.0, 1.0))], dtype=np.float32))
+
+    if spec.num_pairs > 0:
+        pair_dists = []
+        pair_risks = []
+        for a in range(spec.num_uavs):
+            for b in range(a + 1, spec.num_uavs):
+                d_ab = float(np.linalg.norm(np.asarray(positions[a]) - np.asarray(positions[b])))
+                pair_dists.append(d_ab / max_span)
+                pair_risks.append(float(np.clip((2.0 * spec.d_safe - d_ab) / max(1e-4, 2.0 * spec.d_safe), 0.0, 1.0)))
+        parts.append(np.array(pair_dists, dtype=np.float32))
+        parts.append(np.array(pair_risks, dtype=np.float32))
+
+    if coarse_map_vec is None:
+        coarse_map_vec = compute_coarse_obstacle_grid(obstacles, spec.bounds, spec.coarse_map_shape)
+    parts.append(np.asarray(coarse_map_vec, dtype=np.float32))
+
+    state = np.concatenate(parts).astype(np.float32)
+    assert state.shape == (spec.critic_state_dim,), (
+        f"Expected critic_state_dim={spec.critic_state_dim}, got {state.shape}"
+    )
+    return state

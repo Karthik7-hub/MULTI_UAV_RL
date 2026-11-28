@@ -1,72 +1,64 @@
-"""
-# =============================================================================
-# MULTI-UAV REINFORCEMENT LEARNING & GEOMETRIC PATH PLANNING MODELS
-# =============================================================================
-# This package implements the complete algorithmic suite evaluated in the research:
-#
-# 1. Multi-Agent Reinforcement Learning (MARL):
-#    - MAPPO: Centralized Training & Decentralized Execution (CTDE) (Proposed)
-#    - IPPO:  Independent PPO (Decentralized Training & Execution / DTDE)
-#    - CPPO:  Centralized PPO (Centralized Training & Execution / CTCE Upper Bound)
-#    - MADDPG: Off-policy Multi-Agent DDPG with continuous actor and Gumbel-Softmax
-#
-# 2. Geometric & Sampling Path Planners:
-#    - AStar3DPlanner: Deterministic 26-connected 3D grid graph search
-#    - RRTStar3DPlanner: Asymptotically optimal sampling-based tree planner
-#    - SAPFNavigator: Sequential Adaptive Potential Field with circulation vortex
-#
-# 3. Hierarchical Hybrid Architecture:
-#    - HybridAStarMAPPONavigator: High-level 3D A* global corridor planning +
-#      low-level 3D Pure Pursuit tracking and decentralized MAPPO MEC offloading
-#
-# 4. Classical Rule-Based MEC Offloading Heuristics:
-#    - EnergyDeadlineAwareGreedyPolicy, LowestLatencyPolicy, NearestFeasiblePolicy,
-#      LocalOnlyPolicy, EdgeOnlyPolicy, RandomFeasiblePolicy
-# =============================================================================
+"""Navigation-Only Multi-UAV Path Planning & MARL Package.
+
+Exports:
+- MARL policies (CTDE MAPPO, DTDE IPPO, Off-policy MADDPG, CTCE CPPO)
+- Global 3D path planners & trackers (HierarchicalAStar, AStar3DPlanner, PurePursuit3DController)
+- Classical & Hybrid navigation baselines (HPABaseline, AStarBaseline, CoopAStarBaseline,
+  RRTStarBaseline, SAPFBaseline, HybridAStarMAPPONavigator)
+- Strict checkpoint compatibility exception (IncompatibleCheckpointError)
 """
 
-from models.mappo import MAPPOAgent, ActorNetwork, CriticNetwork, RolloutBuffer
-from models.astar import AStarBaseline, AStar3DPlanner, HybridAStarMAPPONavigator
-from models.ippo import IPPOAgent, LocalCriticNetwork
-from models.maddpg import MADDPGAgent, MADDPGActor, MADDPGCritic, ReplayBuffer
-from models.cppo import CPPOAgent
-from models.rrt_star import RRTStarBaseline, RRTStar3DPlanner
 from models.apf import SAPFBaseline, SAPFNavigator
-from models.baselines import (
-    AStarJointBaseline,
-    EnergyDeadlineAwareGreedyPolicy,
-    LowestLatencyPolicy,
-    NearestFeasiblePolicy,
-    LocalOnlyPolicy,
-    EdgeOnlyPolicy,
-    RandomFeasiblePolicy
+from models.astar import (
+    AStar3DPlanner,
+    AStarBaseline,
+    HPABaseline,
+    HybridAStarMAPPONavigator,
+    PurePursuit3DController,
 )
+from models.baselines import CoopAStarBaseline
+from models.cppo import CPPOActor, CPPOAgent, CPPORolloutBuffer
+from models.hpa import HierarchicalAStar
+from models.ippo import IPPOAgent, IPPORolloutBuffer, LocalCriticNetwork
+from models.maddpg import MADDPGActor, MADDPGAgent, MADDPGCritic, ReplayBuffer
+from models.mappo import (
+    NAV_SCHEMA_VERSION,
+    ActorNetwork,
+    CriticNetwork,
+    IncompatibleCheckpointError,
+    MAPPOAgent,
+    RolloutBuffer,
+    RunningMeanStd,
+)
+from models.rrt_star import RRTStar3DPlanner, RRTStarBaseline
 
 __all__ = [
-    "MAPPOAgent",
     "ActorNetwork",
-    "CriticNetwork",
-    "RolloutBuffer",
-    "AStarBaseline",
     "AStar3DPlanner",
-    "HybridAStarMAPPONavigator",
-    "IPPOAgent",
-    "LocalCriticNetwork",
-    "MADDPGAgent",
-    "MADDPGActor",
-    "MADDPGCritic",
-    "ReplayBuffer",
+    "AStarBaseline",
+    "CoopAStarBaseline",
+    "CPPOActor",
     "CPPOAgent",
-    "RRTStarBaseline",
+    "CPPORolloutBuffer",
+    "CriticNetwork",
+    "HierarchicalAStar",
+    "HPABaseline",
+    "HybridAStarMAPPONavigator",
+    "IncompatibleCheckpointError",
+    "IPPOAgent",
+    "IPPORolloutBuffer",
+    "LocalCriticNetwork",
+    "MADDPGActor",
+    "MADDPGAgent",
+    "MADDPGCritic",
+    "MAPPOAgent",
+    "NAV_SCHEMA_VERSION",
+    "PurePursuit3DController",
+    "ReplayBuffer",
+    "RolloutBuffer",
     "RRTStar3DPlanner",
+    "RRTStarBaseline",
+    "RunningMeanStd",
     "SAPFBaseline",
     "SAPFNavigator",
-    "AStarJointBaseline",
-    "EnergyDeadlineAwareGreedyPolicy",
-    "LowestLatencyPolicy",
-    "NearestFeasiblePolicy",
-    "LocalOnlyPolicy",
-    "EdgeOnlyPolicy",
-    "RandomFeasiblePolicy"
 ]
-

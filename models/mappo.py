@@ -1,544 +1,596 @@
-"""
-Multi-Agent Proximal Policy Optimization (MAPPO) with Centralized Training and Decentralized Execution (CTDE).
-Simultaneously optimizes:
-- Discrete task offloading target (Categorical distribution)
-- Continuous 3D velocity displacement (Gaussian distribution)
+"""Navigation-Only MAPPO (CTDE) Implementation for Multi-UAV 3D Navigation.
+
+Features:
+- Pure continuous 3D Gaussian movement policy (`pure`, `residual`, `astar_residual`, `hpa_residual`)
+  with ZERO MEC / offloading heads, ZERO categorical offloading log-probs, and ZERO APF leakage
+  in `pure`, `astar_residual`, and `hpa_residual`.
+- Exact raw-action storage & exact Gaussian log-probability evaluation (zero clip distortion).
+- Multi-episode `RolloutBuffer` with exact per-episode GAE resetting and truncation bootstrapping.
+- Configurable centralized critic (`critic_hidden_dim`: 128 or 256) with LayerNorm.
+- Optional running return/value normalization (`RunningMeanStd`).
+- Strict checkpoint compatibility verification raising `IncompatibleCheckpointError`
+  (never silently slicing/adapting mismatched dimensions or legacy MEC checkpoints).
+- Comprehensive PPO / critic diagnostics (`actor_loss`, `critic_loss`, `explained_variance`,
+  `entropy`, `approx_kl`, `clip_fraction`, `actor_grad_norm`, `critic_grad_norm`).
 """
 
-import os
+import math
+from typing import Any, Dict, List, Optional, Tuple
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.distributions import Categorical, Normal
-import numpy as np
-from typing import Dict, Tuple, Optional, Any
+from torch.distributions import Normal
 
-from env.observation_builder import (
-    OBS_DIM,
-    NAV_FEATURE_INDICES,
-    NAV_DIM,
-    OFFLOAD_FEATURE_INDICES,
-    OFFLOAD_DIM
-)
+from env.observation_builder import NAV_SCHEMA_VERSION
+from utils.device import DeviceManager
+
+
+class IncompatibleCheckpointError(RuntimeError):
+    """Raised when a model checkpoint does not match target navigation schema or architecture."""
+
+
+VALID_POLICY_VARIANTS = ("pure", "residual", "astar_residual", "hpa_residual")
+
+
+class RunningMeanStd:
+    """Numerically stable running mean and variance tracker (Welford / Chan parallel form)."""
+
+    def __init__(self, epsilon: float = 1e-4):
+        self.mean = 0.0
+        self.var = 1.0
+        self.count = float(epsilon)
+
+    def update(self, x: np.ndarray) -> None:
+        arr = np.asarray(x, dtype=np.float64).ravel()
+        if arr.size == 0:
+            return
+        batch_mean = float(np.mean(arr))
+        batch_var = float(np.var(arr))
+        batch_count = float(arr.size)
+
+        delta = batch_mean - self.mean
+        tot_count = self.count + batch_count
+        new_mean = self.mean + delta * batch_count / tot_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        m2 = m_a + m_b + (delta ** 2) * self.count * batch_count / tot_count
+        self.mean = new_mean
+        self.var = max(1e-6, m2 / tot_count)
+        self.count = tot_count
+
+    @property
+    def std(self) -> float:
+        return float(math.sqrt(max(1e-6, self.var)))
+
+    def state_dict(self) -> Dict[str, float]:
+        return {"mean": float(self.mean), "var": float(self.var), "count": float(self.count)}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        self.mean = float(state.get("mean", 0.0))
+        self.var = float(state.get("var", 1.0))
+        self.count = float(state.get("count", 1e-4))
+
+
+def _orthogonal_init(layer: nn.Module, gain: float = math.sqrt(2.0)) -> None:
+    if isinstance(layer, nn.Linear):
+        nn.init.orthogonal_(layer.weight, gain=gain)
+        if layer.bias is not None:
+            nn.init.constant_(layer.bias, 0.0)
+
 
 class ActorNetwork(nn.Module):
+    """Decentralized continuous 3D movement policy shared across UAVs."""
+
     def __init__(
         self,
-        obs_dim: int = OBS_DIM,
-        num_offload_actions: int = 5,
+        obs_dim: int,
         hidden_dim: int = 128,
-        max_disp: float = 15.0,
-        policy_variant: str = "pure",  # "pure" (Variant A) or "residual" (Variant B)
-        enable_terminal_damping: bool = True
+        v_max: float = 15.0,
+        delta_t: float = 1.0,
+        policy_variant: str = "pure",
+        action_scale: Optional[float] = None,
     ):
         super().__init__()
-        self.obs_dim = obs_dim
-        self.max_disp = max_disp
-        self.policy_variant = policy_variant.lower()
-        self.enable_terminal_damping = enable_terminal_damping
+        if policy_variant not in VALID_POLICY_VARIANTS:
+            raise ValueError(
+                f"Unknown policy_variant '{policy_variant}'. Must be one of {VALID_POLICY_VARIANTS}."
+            )
+        self.obs_dim = int(obs_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.v_max = float(v_max)
+        self.delta_t = float(delta_t)
+        self.policy_variant = str(policy_variant)
+        self.action_scale = float(action_scale if action_scale is not None else (self.v_max * self.delta_t))
 
-        # Authoritative Two-Stream Decoupled Slices:
-        self.nav_indices = list(NAV_FEATURE_INDICES) + (list(range(OBS_DIM, obs_dim)) if self.policy_variant == 'astar_residual' else [])
-        self.nav_dim = len(self.nav_indices)
-        self.offload_indices = OFFLOAD_FEATURE_INDICES
-        self.offload_dim = OFFLOAD_DIM  # 10 dims: coordinates, task attributes, channel rate, peers
-
-        # 1. Dedicated 3D Spatial Navigation Stream
-        self.nav_backbone = nn.Sequential(
-            nn.Linear(self.nav_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+        self.move_backbone = nn.Sequential(
+            nn.Linear(self.obs_dim, self.hidden_dim),
             nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.Tanh()
-        )
-        # Production Movement Head Initialization:
-        # Orthogonal gain = 0.01 for near-zero initial mean velocity;
-        # Log std = 0.5 (sigma = 1.65) for balanced isotropic directional exploration P(v_|| > 0) = 50.4%
-        self.move_mean_head = nn.Linear(hidden_dim, 3)
-        self.move_log_std = nn.Parameter(torch.full((3,), 0.5, dtype=torch.float32))
-
-        # 2. Dedicated Task Offloading & MEC Stream
-        self.offload_backbone = nn.Sequential(
-            nn.Linear(self.offload_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+            nn.Linear(self.hidden_dim, self.hidden_dim),
             nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.Tanh()
         )
-        self.offload_head = nn.Linear(hidden_dim, num_offload_actions)
+        self.move_mean_head = nn.Linear(self.hidden_dim, 3)
 
-        # Standard orthogonal layer initialization for hidden representations
-        for m in self.nav_backbone:
-            if isinstance(m, nn.Linear):
-                nn.init.orthogonal_(m.weight, gain=float(np.sqrt(2)))
-                nn.init.constant_(m.bias, 0.0)
-        for m in self.offload_backbone:
-            if isinstance(m, nn.Linear):
-                nn.init.orthogonal_(m.weight, gain=float(np.sqrt(2)))
-                nn.init.constant_(m.bias, 0.0)
+        init_log_std = -0.8 if policy_variant in ("astar_residual", "hpa_residual") else -0.5
+        self.move_log_std = nn.Parameter(torch.full((3,), init_log_std))
 
-        nn.init.orthogonal_(self.move_mean_head.weight, gain=0.01)
-        nn.init.constant_(self.move_mean_head.bias, 0.0)
-        nn.init.orthogonal_(self.offload_head.weight, gain=0.01)
-        nn.init.constant_(self.offload_head.bias, 0.0)
+        for m in self.move_backbone:
+            _orthogonal_init(m, gain=math.sqrt(2.0))
+        _orthogonal_init(self.move_mean_head, gain=0.01)
 
-    def compute_nominal_apf_guidance(self, obs: torch.Tensor) -> torch.Tensor:
-        """Computes verified nominal APF controller vector with 2D cross-product directional steering."""
-        station_vec = obs[:, 6:9]
-        dist = torch.norm(station_vec, dim=-1, keepdim=True) * 200.0
-        dir_to_station = station_vec / (torch.norm(station_vec, dim=-1, keepdim=True) + 1e-6)
-        # Smooth terminal attractor scaling: slows down inside 10m to dock smoothly into station
-        guidance = dir_to_station * torch.clamp(dist / 10.0, 0.0, 1.0)
+    def forward(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        feat = self.move_backbone(obs)
+        move_mean = torch.tanh(self.move_mean_head(feat)) * self.action_scale
+        clamped_log_std = torch.clamp(self.move_log_std, -4.0, 0.5).expand_as(move_mean)
+        move_std = torch.exp(clamped_log_std)
+        return move_mean, move_std
 
-        # In observation_builder.py (OBS_DIM = 22):
-        # obs[:, 17:19]: 2D Direction Vector to Closest Obstacle [dx/d, dy/d]
-        # obs[:, 19:20]: Distance to Closest Obstacle Surface (normalized by 50.0m)
-        # obs[:, 20:22]: 2D Obstacle Clearance Tangent Vector [tx, ty]
-        obs_vec_xy = obs[:, 17:19]
-        obs_dist = obs[:, 19:20] * 50.0
-        tangent_precomputed = obs[:, 20:22]
-        obs_dot = (dir_to_station[:, :2] * obs_vec_xy).sum(dim=-1, keepdim=True)
+    def sample_action(
+        self, obs: torch.Tensor, deterministic: bool = False
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Samples raw continuous 3D action and exact corresponding Gaussian log-prob."""
+        move_mean, move_std = self.forward(obs)
+        dist = Normal(move_mean, move_std)
+        action = move_mean if deterministic else dist.sample()
+        log_prob = dist.log_prob(action).sum(dim=-1)
+        return action, log_prob
 
-        # 2D cross-product to detect whether obstacle is on left or right of flight path:
-        # cross > 0 means obstacle is to the LEFT -> steer RIGHT (-tangent)
-        # cross < 0 means obstacle is to the RIGHT -> steer LEFT (+tangent)
-        cross_2d = dir_to_station[:, 0:1] * obs_vec_xy[:, 1:2] - dir_to_station[:, 1:2] * obs_vec_xy[:, 0:1]
-        sign_turn = torch.where(cross_2d >= 0.0, -torch.ones_like(cross_2d), torch.ones_like(cross_2d))
-        tangent_xy = torch.stack([-obs_vec_xy[:, 1], obs_vec_xy[:, 0]], dim=-1) * sign_turn
+    def evaluate_actions(
+        self, obs: torch.Tensor, raw_actions: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Evaluates exact log_prob and Gaussian entropy for stored raw_actions."""
+        move_mean, move_std = self.forward(obs)
+        dist = Normal(move_mean, move_std)
+        log_prob = dist.log_prob(raw_actions).sum(dim=-1)
+        entropy = dist.entropy().sum(dim=-1)
+        return log_prob, entropy
 
-        # Prefer precomputed analytical clearance tangent when available; fall back to tangent_xy
-        tangent_norm = torch.norm(tangent_precomputed, dim=-1, keepdim=True)
-        effective_tangent = torch.where(tangent_norm > 0.1, tangent_precomputed, tangent_xy)
-
-        avoid_weight = torch.clamp((25.0 - obs_dist) / 20.0, 0.0, 1.8) * torch.clamp(obs_dot, 0.0, 1.0)
-        avoid_vector = 1.0 * effective_tangent - 0.6 * obs_vec_xy
-
-        # Add vertical climbing component when obstacle directly blocks horizontal path,
-        # but permit descent if the goal is below and avoid over-climbing above obstacles
-        curr_alt = obs[:, 2:3] * 200.0
-        can_climb = torch.where(dir_to_station[:, 2:3] < -0.1, torch.zeros_like(curr_alt), torch.clamp((75.0 - curr_alt) / 20.0, 0.0, 1.0))
-        climb_z = torch.clamp((25.0 - obs_dist) / 20.0, 0.0, 1.0) * torch.clamp(obs_dot, 0.0, 1.0) * 0.8 * can_climb
-
-        combined_xy = guidance[:, :2] + avoid_weight * avoid_vector
-        combined_z = guidance[:, 2:3] + climb_z
-        return torch.cat([combined_xy, combined_z], dim=-1)
-
-    def forward(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        nav_feat = obs[..., self.nav_indices]
-        offload_feat = obs[..., self.offload_indices]
-
-        nav_features = self.nav_backbone(nav_feat)
-        offload_features = self.offload_backbone(offload_feat)
-
-        offload_logits = self.offload_head(offload_features)
-        learned_move = self.move_mean_head(nav_features)
-
-        station_vec = obs[:, 6:9]
-        dist = torch.norm(station_vec, dim=-1, keepdim=True) * 200.0
-
-        if self.policy_variant == "astar_residual":
-            # Pure learned correction; A* reference is applied by the environment wrapper.
-            move_mean = torch.tanh(learned_move) * (self.max_disp * 0.3)
-            move_std = torch.exp(torch.clamp(self.move_log_std, -1.5, 1.5))
-            return offload_logits, move_mean, move_std
-        elif self.policy_variant == "residual":
-            # Variant B: Residual RL (Nominal APF + Learned Policy Correction)
-            nominal_guidance = self.compute_nominal_apf_guidance(obs)
-            if self.enable_terminal_damping:
-                rl_terminal_damping = torch.clamp((dist - 1.0) / 8.0, 0.0, 1.0)
-                raw_move = (0.4 * rl_terminal_damping) * learned_move + 2.0 * nominal_guidance
-            else:
-                raw_move = 0.4 * learned_move + 2.0 * nominal_guidance
-        elif self.policy_variant == "apf_only":
-            # Variant C: APF Baseline (Zero Learned Guidance, Gain 2.0 APF Alone)
-            nominal_guidance = self.compute_nominal_apf_guidance(obs)
-            raw_move = 2.0 * nominal_guidance
-        else:
-            # Variant A: Pure MAPPO (100% Neural Policy Output, Zero Injected Guidance)
-            raw_move = learned_move
-
-        # Proportional speed bounding near goal prevents overshoot / orbiting limit cycles
-        allowed_disp = torch.clamp(dist * 0.8, 0.3, self.max_disp)
-        move_mean = torch.tanh(raw_move) * allowed_disp
-        move_std = torch.exp(torch.clamp(self.move_log_std, -1.5, 1.5))
-        return offload_logits, move_mean, move_std
-
-    def sample_action(self, obs: torch.Tensor, deterministic: bool = False):
-        logits, mean, std = self.forward(obs)
-        dist_offload = Categorical(logits=logits)
-        dist_move = Normal(mean, std)
-
-        if deterministic:
-            act_offload = torch.argmax(logits, dim=-1)
-            act_move = mean
-        else:
-            act_offload = dist_offload.sample()
-            act_move = dist_move.sample()
-
-        log_prob_offload = dist_offload.log_prob(act_offload)
-        log_prob_move = dist_move.log_prob(act_move).sum(dim=-1)
-        total_log_prob = log_prob_offload + log_prob_move
-
-        return act_move, act_offload, total_log_prob
-
-    def evaluate_actions(self, obs: torch.Tensor, act_move: torch.Tensor, act_offload: torch.Tensor):
-        logits, mean, std = self.forward(obs)
-        dist_offload = Categorical(logits=logits)
-        dist_move = Normal(mean, std)
-
-        log_prob_offload = dist_offload.log_prob(act_offload)
-        log_prob_move = dist_move.log_prob(act_move).sum(dim=-1)
-        total_log_prob = log_prob_offload + log_prob_move
-
-        entropy = dist_offload.entropy() + dist_move.entropy().sum(dim=-1)
-        return total_log_prob, entropy
 
 class CriticNetwork(nn.Module):
+    """Centralized MAPPO Value Network consuming global navigation fleet state."""
+
     def __init__(self, state_dim: int, hidden_dim: int = 128):
         super().__init__()
+        self.state_dim = int(state_dim)
+        self.hidden_dim = int(hidden_dim)
         self.net = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+            nn.Linear(self.state_dim, self.hidden_dim),
+            nn.LayerNorm(self.hidden_dim),
             nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+            nn.Linear(self.hidden_dim, self.hidden_dim),
+            nn.LayerNorm(self.hidden_dim),
             nn.Tanh(),
-            nn.Linear(hidden_dim, 1)
+            nn.Linear(self.hidden_dim, 1),
         )
-        for layer in self.net:
-            if isinstance(layer, nn.Linear):
-                nn.init.orthogonal_(layer.weight, gain=float(np.sqrt(2)))
-                nn.init.constant_(layer.bias, 0.0)
-        nn.init.orthogonal_(self.net[-1].weight, gain=1.0)
-        nn.init.constant_(self.net[-1].bias, 0.0)
+        for m in self.net[:-1]:
+            if isinstance(m, nn.Linear):
+                _orthogonal_init(m, gain=math.sqrt(2.0))
+        _orthogonal_init(self.net[-1], gain=1.0)
 
-    def forward(self, state: torch.Tensor) -> torch.Tensor:
-        return self.net(state)
+    def forward(self, global_state: torch.Tensor) -> torch.Tensor:
+        return self.net(global_state).squeeze(-1)
+
 
 class RolloutBuffer:
-    def __init__(self, num_steps: int, num_uavs: int, obs_dim: int, state_dim: int):
-        self.num_steps = num_steps
-        self.num_uavs = num_uavs
-        self.obs_buf = np.zeros((num_steps, num_uavs, obs_dim), dtype=np.float32)
-        self.state_buf = np.zeros((num_steps, state_dim), dtype=np.float32)
-        self.act_move_buf = np.zeros((num_steps, num_uavs, 3), dtype=np.float32)
-        self.act_offload_buf = np.zeros((num_steps, num_uavs), dtype=np.int64)
-        self.log_prob_buf = np.zeros((num_steps, num_uavs), dtype=np.float32)
-        self.reward_buf = np.zeros((num_steps,), dtype=np.float32)
-        self.value_buf = np.zeros((num_steps,), dtype=np.float32)
-        self.done_buf = np.zeros((num_steps,), dtype=np.float32)
-        self.term_buf = np.zeros((num_steps,), dtype=np.float32)
-        self.step_idx = 0
+    """Multi-episode CTDE Rollout Buffer with exact per-episode GAE boundaries."""
 
-    def insert(self, obs, state, act_move, act_offload, log_prob, reward, value, done, terminated: bool = False):
-        t = self.step_idx
-        for j in range(self.num_uavs):
-            self.obs_buf[t, j] = obs[j]
-            self.act_move_buf[t, j] = act_move[j]
-            self.act_offload_buf[t, j] = act_offload[j]
-            self.log_prob_buf[t, j] = log_prob[j]
-        self.state_buf[t] = state
-        self.reward_buf[t] = reward
-        self.value_buf[t] = value
-        self.done_buf[t] = float(done)
-        self.term_buf[t] = float(terminated)
-        self.step_idx += 1
+    def __init__(self, obs_dim: int, state_dim: int, num_uavs: int = 4):
+        self.obs_dim = int(obs_dim)
+        self.state_dim = int(state_dim)
+        self.num_uavs = int(num_uavs)
+        self.clear()
 
-    def compute_gae(self, last_val: float, last_terminated: bool = False, gamma: float = 0.99, gae_lambda: float = 0.95):
-        """
-        # =========================================================================
-        # MATHEMATICAL DERIVATION: GENERALIZED ADVANTAGE ESTIMATION (GAE)
-        # =========================================================================
-        # 1. Temporal Difference (TD) Residual at step t:
-        #    delta_t^V = r_t + gamma * V(s_{t+1}) * (1 - d_t) - V(s_t)
-        #    where:
-        #    - r_t: Team scalar reward obtained at step t.
-        #    - gamma in [0, 1]: Future return discount factor (default: 0.99).
-        #    - V(s_{t+1}): Centralized Critic value estimate for the next global state.
-        #    - d_t: 1.0 if episode genuinely terminated (arrival or collision), 0.0 otherwise.
-        #           NOTE: If an episode reaches episode_length without terminal failure
-        #           (truncated), d_t=0 and we bootstrap with last_val to avoid truncation bias.
-        #    - V(s_t): Value predicted by Centralized Critic at current global state s_t.
-        #
-        # 2. Generalized Advantage Estimator A_t^{GAE(gamma, lambda)}:
-        #    A_t = delta_t^V + (gamma * lambda) * (1 - d_t) * A_{t+1}
-        #    where lambda in [0, 1] balances variance vs bias:
-        #    - lambda = 0: A_t = delta_t^V (lowest variance, highest TD bias)
-        #    - lambda = 1: A_t = sum_{l=0}^inf gamma^l r_{t+l} - V(s_t) (unbiased Monte Carlo, high variance)
-        #    - lambda = 0.95: Schulman et al. optimal trade-off parameter.
-        #
-        # 3. Target Returns for Critic MSE Training:
-        #    R_t = A_t + V(s_t)  (equivalent to empirical lambda-return)
-        # =========================================================================
-        """
-        actual_steps = max(1, self.step_idx)
-        advantages = np.zeros(actual_steps, dtype=np.float32)
-        last_gae = 0.0
-        for t in reversed(range(actual_steps)):
-            if t == actual_steps - 1:
-                next_val = last_val
-                # If truncated by time limit, bootstrap next_val! Only zero out on genuine termination.
-                next_non_terminal = 1.0 - float(last_terminated)
+    def clear(self) -> None:
+        self.obs: List[np.ndarray] = []
+        self.states: List[np.ndarray] = []
+        self.actions: List[np.ndarray] = []
+        self.log_probs: List[np.ndarray] = []
+        self.rewards: List[float] = []
+        self.dones: List[float] = []
+        self.values: List[float] = []
+        self.episode_ends: List[bool] = []
+        self.terminateds: List[bool] = []
+        self.boundary_next_vals: List[float] = []
+        self.advantages: Optional[np.ndarray] = None
+        self.returns: Optional[np.ndarray] = None
+
+    def __len__(self) -> int:
+        return len(self.rewards)
+
+    def add(
+        self,
+        obs_dict: Dict[int, np.ndarray],
+        state: np.ndarray,
+        actions_dict: Dict[int, np.ndarray],
+        log_probs_dict: Dict[int, float],
+        reward: float,
+        done: bool,
+        value: float,
+        terminated: Optional[bool] = None,
+        next_value: float = 0.0,
+    ) -> None:
+        obs_arr = np.stack([np.asarray(obs_dict[j], dtype=np.float32) for j in range(self.num_uavs)], axis=0)
+        act_arr = np.stack([np.asarray(actions_dict[j], dtype=np.float32) for j in range(self.num_uavs)], axis=0)
+        lp_arr = np.array([float(log_probs_dict[j]) for j in range(self.num_uavs)], dtype=np.float32)
+
+        is_end = bool(done)
+        is_term = bool(done) if terminated is None else bool(terminated)
+        b_next = 0.0 if (is_end and is_term) else (float(next_value) if is_end else 0.0)
+
+        self.obs.append(obs_arr)
+        self.states.append(np.asarray(state, dtype=np.float32))
+        self.actions.append(act_arr)
+        self.log_probs.append(lp_arr)
+        self.rewards.append(float(reward))
+        self.dones.append(1.0 if done else 0.0)
+        self.values.append(float(value))
+        self.episode_ends.append(is_end)
+        self.terminateds.append(is_term)
+        self.boundary_next_vals.append(b_next)
+
+    def finish_episode(self, last_value: float = 0.0, terminated: bool = False) -> None:
+        """Marks the most recently added step as an episode boundary for exact GAE."""
+        if not self.rewards:
+            return
+        self.episode_ends[-1] = True
+        self.terminateds[-1] = bool(terminated)
+        self.boundary_next_vals[-1] = 0.0 if terminated else float(last_value)
+
+    def compute_returns_and_advantages(
+        self, last_value: float = 0.0, gamma: float = 0.99, gae_lambda: float = 0.95
+    ) -> None:
+        T = len(self.rewards)
+        if T == 0:
+            self.advantages = np.zeros(0, dtype=np.float32)
+            self.returns = np.zeros(0, dtype=np.float32)
+            return
+
+        adv = np.zeros(T, dtype=np.float32)
+        gae = 0.0
+
+        # Ensure final step closes cleanly if caller didn't invoke finish_episode
+        end_flags = list(self.episode_ends)
+        term_flags = list(self.terminateds)
+        next_vals = list(self.boundary_next_vals)
+        if not end_flags[-1]:
+            end_flags[-1] = True
+            term_flags[-1] = False
+            next_vals[-1] = float(last_value)
+
+        for t in reversed(range(T)):
+            if end_flags[t]:
+                gae = 0.0
+                next_v = 0.0 if term_flags[t] else float(next_vals[t])
             else:
-                next_val = self.value_buf[t + 1]
-                next_non_terminal = 1.0 - self.term_buf[t]
+                next_v = float(self.values[t + 1])
+            delta = float(self.rewards[t]) + gamma * next_v - float(self.values[t])
+            gae = delta + gamma * gae_lambda * gae
+            adv[t] = gae
 
-            # TD error delta_t
-            delta = self.reward_buf[t] + gamma * next_val * next_non_terminal - self.value_buf[t]
-            # Recursive accumulation of exponentially discounted TD errors
-            last_gae = delta + gamma * gae_lambda * next_non_terminal * last_gae
-            advantages[t] = last_gae
-        returns = advantages + self.value_buf[:actual_steps]
-        return advantages, returns
+        values_arr = np.asarray(self.values, dtype=np.float32)
+        self.advantages = adv
+        self.returns = (adv + values_arr).astype(np.float32)
+
 
 class MAPPOAgent:
+    """CTDE Multi-Agent Proximal Policy Optimization Agent (Navigation-Only)."""
+
+    algorithm_name = "mappo"
+
     def __init__(
         self,
-        obs_dim: int = OBS_DIM,
-        state_dim: int = 40,
+        obs_dim: int,
+        state_dim: int,
         num_uavs: int = 4,
-        num_offload_actions: int = 5,
         hidden_dim: int = 128,
+        critic_hidden_dim: int = 128,
+        v_max: float = 15.0,
+        delta_t: float = 1.0,
         actor_lr: float = 3e-4,
         critic_lr: float = 1e-3,
-        clip_eps: float = 0.2,
+        gamma: float = 0.99,
+        gae_lambda: float = 0.95,
+        clip_epsilon: float = 0.2,
         entropy_coef: float = 0.01,
-        value_coef: float = 0.5,
+        value_loss_coef: float = 0.5,
         max_grad_norm: float = 0.5,
+        ppo_epochs: int = 5,
+        batch_size: int = 128,
         policy_variant: str = "pure",
-        enable_terminal_damping: bool = True,
-        device: str = "cpu"
+        action_scale: Optional[float] = None,
+        has_path_context: Optional[bool] = None,
+        sensing_radius: float = 25.0,
+        planner_type: str = "none",
+        region_size: float = 25.0,
+        voxel_resolution: float = 5.0,
+        reward_mode: str = "route_independent",
+        normalize_values: bool = False,
+        device: str = "auto",
     ):
-        self.obs_dim = obs_dim
-        self.state_dim = state_dim
-        self.num_uavs = num_uavs
-        self.clip_eps = clip_eps
-        self.entropy_coef = entropy_coef
-        self.value_coef = value_coef
-        self.max_grad_norm = max_grad_norm
-        self.policy_variant = policy_variant.lower()
-        self.enable_terminal_damping = enable_terminal_damping
-
-        from utils.device import DeviceManager
-        if isinstance(device, str):
-            self.device = DeviceManager.select_device(device)
-        else:
-            self.device = device
+        self.device = DeviceManager.select_device(device)
+        self.obs_dim = int(obs_dim)
+        self.state_dim = int(state_dim)
+        self.num_uavs = int(num_uavs)
+        self.hidden_dim = int(hidden_dim)
+        self.critic_hidden_dim = int(critic_hidden_dim)
+        self.v_max = float(v_max)
+        self.delta_t = float(delta_t)
+        self.gamma = float(gamma)
+        self.gae_lambda = float(gae_lambda)
+        self.clip_epsilon = float(clip_epsilon)
+        self.entropy_coef = float(entropy_coef)
+        self.value_loss_coef = float(value_loss_coef)
+        self.max_grad_norm = float(max_grad_norm)
+        self.ppo_epochs = int(ppo_epochs)
+        self.batch_size = int(batch_size)
+        self.policy_variant = str(policy_variant)
+        self.has_path_context = (
+            bool(policy_variant in ("astar_residual", "hpa_residual"))
+            if has_path_context is None
+            else bool(has_path_context)
+        )
+        self.sensing_radius = float(sensing_radius)
+        self.planner_type = str(planner_type)
+        self.region_size = float(region_size)
+        self.voxel_resolution = float(voxel_resolution)
+        self.reward_mode = str(reward_mode)
+        self.normalize_values = bool(normalize_values)
+        self.return_rms = RunningMeanStd()
 
         self.actor = ActorNetwork(
-            obs_dim=obs_dim,
-            num_offload_actions=num_offload_actions,
-            hidden_dim=hidden_dim,
+            obs_dim=self.obs_dim,
+            hidden_dim=self.hidden_dim,
+            v_max=self.v_max,
+            delta_t=self.delta_t,
             policy_variant=self.policy_variant,
-            enable_terminal_damping=self.enable_terminal_damping
+            action_scale=action_scale,
         ).to(self.device)
-        self.critic = CriticNetwork(state_dim, hidden_dim).to(self.device)
+        self.action_scale = float(self.actor.action_scale)
+        self.critic = CriticNetwork(
+            state_dim=self.state_dim,
+            hidden_dim=self.critic_hidden_dim,
+        ).to(self.device)
 
         self.actor_opt = optim.Adam(self.actor.parameters(), lr=actor_lr, eps=1e-5)
         self.critic_opt = optim.Adam(self.critic.parameters(), lr=critic_lr, eps=1e-5)
+        self.buffer = RolloutBuffer(self.obs_dim, self.state_dim, self.num_uavs)
 
-    def get_actions(self, obs_dict: Dict[int, np.ndarray], deterministic: bool = False):
-        actions = {}
-        act_move_dict = {}
-        act_offload_dict = {}
-        log_probs = {}
-
-        if self.actor.training:
-            self.actor.eval()
-        with torch.no_grad():
-            obs_batch = np.stack([obs_dict[j] for j in range(self.num_uavs)], axis=0)
-            t_obs = torch.as_tensor(obs_batch, dtype=torch.float32, device=self.device)
-            move, offload, log_p = self.actor.sample_action(t_obs, deterministic=deterministic)
-
-            m_np = move.cpu().numpy()
-            o_np = offload.cpu().numpy()
-            lp_np = log_p.cpu().numpy()
-            for j in range(self.num_uavs):
-                m_j = np.array(m_np[j], dtype=np.float32, copy=True)
-                o_j = int(o_np[j])
-                actions[j] = {"move": m_j, "offload": o_j}
-                act_move_dict[j] = m_j
-                act_offload_dict[j] = o_j
-                log_probs[j] = float(lp_np[j])
-
-        return actions, act_move_dict, act_offload_dict, log_probs
-
+    @torch.no_grad()
     def get_value(self, state: np.ndarray) -> float:
-        if self.critic.training:
-            self.critic.eval()
-        with torch.no_grad():
-            t_s = torch.as_tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
-            v = self.critic(t_s)
-            return float(v.squeeze(0).item())
+        state_t = torch.tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
+        return float(self.critic(state_t).squeeze(0).item())
 
-    def update(
-        self,
-        buffer: RolloutBuffer,
-        next_state: Optional[np.ndarray] = None,
-        last_terminated: bool = False,
-        ppo_epochs: int = 5,
-        batch_size: int = 64,
-        gamma: float = 0.99,
-        gae_lambda: float = 0.95
-    ):
-        """
-        # =========================================================================
-        # MATHEMATICAL DERIVATION: PPO CLIPPED SURROGATE POLICY & VALUE UPDATES
-        # =========================================================================
-        # 1. Advantage Normalization:
-        #    hat{A}_t = (A_t - mu_A) / (sigma_A + 1e-8)
-        #    Ensures balanced gradients regardless of reward scaling across curriculum stages.
-        #
-        # 2. Probability Ratio r_t(theta):
-        #    r_t(theta) = pi_theta(a_t | o_t) / pi_{theta_old}(a_t | o_t)
-        #               = exp( log pi_theta(a_t | o_t) - log pi_{theta_old}(a_t | o_t) )
-        #    Measures how much more or less likely the updated policy would choose action a_t.
-        #
-        # 3. Clipped Surrogate Actor Loss L^{CLIP}(theta):
-        #    L^{CLIP}(theta) = - E_t [ min( r_t(theta) hat{A}_t,
-        #                                  clip(r_t(theta), 1 - eps, 1 + eps) hat{A}_t ) ]
-        #                      - c_ent * H(pi_theta( . | o_t))
-        #    where:
-        #    - eps = 0.2: PPO trust-region clipping threshold.
-        #    - H: Shannon action entropy to incentivize exploratory behavior.
-        #    - c_ent = 0.01: Entropy coefficient.
-        #
-        # 4. Centralized Critic MSE Loss L^V(phi):
-        #    L^V(phi) = E_{t, s_t} [ ( V_phi(s_t) - R_t )^2 ]
-        #    Trained via Adam regression to match target returns R_t across global states.
-        # =========================================================================
-        """
-        valid_len = max(1, buffer.step_idx)
-        if next_state is not None:
-            last_val = self.get_value(next_state)
+    @torch.no_grad()
+    def select_actions(
+        self, obs_dict: Dict[int, np.ndarray], deterministic: bool = False
+    ) -> Tuple[Dict[int, np.ndarray], Dict[int, float]]:
+        actions: Dict[int, np.ndarray] = {}
+        log_probs: Dict[int, float] = {}
+        obs_batch = np.stack([np.asarray(obs_dict[j], dtype=np.float32) for j in range(self.num_uavs)], axis=0)
+        if obs_batch.shape[1] != self.obs_dim:
+            raise ValueError(
+                f"Observation dimension mismatch: model expects obs_dim={self.obs_dim}, got {obs_batch.shape[1]}."
+            )
+        t_obs = torch.tensor(obs_batch, dtype=torch.float32, device=self.device)
+        raw_acts, lp = self.actor.sample_action(t_obs, deterministic=deterministic)
+        raw_np = raw_acts.cpu().numpy().astype(np.float32)
+        lp_np = lp.cpu().numpy()
+
+        for j in range(self.num_uavs):
+            actions[j] = raw_np[j]
+            log_probs[j] = float(lp_np[j])
+        return actions, log_probs
+
+    def update(self, buffer: Optional[RolloutBuffer] = None) -> Dict[str, float]:
+        buf = buffer if buffer is not None else self.buffer
+        T = len(buf)
+        if T == 0 or buf.advantages is None or buf.returns is None:
+            return {
+                "actor_loss": 0.0,
+                "critic_loss": 0.0,
+                "policy_loss": 0.0,
+                "value_loss": 0.0,
+                "explained_variance": 0.0,
+                "entropy": 0.0,
+                "approx_kl": 0.0,
+                "clip_fraction": 0.0,
+                "actor_grad_norm": 0.0,
+                "critic_grad_norm": 0.0,
+            }
+
+        obs_t = torch.tensor(np.asarray(buf.obs, dtype=np.float32), device=self.device)
+        states_t = torch.tensor(np.asarray(buf.states, dtype=np.float32), device=self.device)
+        acts_t = torch.tensor(np.asarray(buf.actions, dtype=np.float32), device=self.device)
+        old_lp_t = torch.tensor(np.asarray(buf.log_probs, dtype=np.float32), device=self.device)
+
+        adv_np = np.asarray(buf.advantages, dtype=np.float32)
+        ret_np = np.asarray(buf.returns, dtype=np.float32)
+        val_np = np.asarray(buf.values, dtype=np.float32)
+
+        # Explained variance prior to update
+        var_y = float(np.var(ret_np))
+        explained_var = 0.0 if var_y < 1e-8 else float(1.0 - np.var(ret_np - val_np) / var_y)
+
+        if self.normalize_values:
+            self.return_rms.update(ret_np)
+            target_np = (ret_np / max(1e-3, self.return_rms.std)).astype(np.float32)
         else:
-            last_val = self.get_value(buffer.state_buf[valid_len - 1])
-        adv, ret = buffer.compute_gae(last_val, last_terminated=last_terminated, gamma=gamma, gae_lambda=gae_lambda)
+            target_np = ret_np
 
-        # Normalize advantages across rollout for stable gradient magnitudes
-        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        if adv_np.size > 1:
+            adv_norm = (adv_np - adv_np.mean()) / (adv_np.std() + 1e-8)
+        else:
+            adv_norm = adv_np
 
-        t_states = torch.tensor(buffer.state_buf[:valid_len], dtype=torch.float32, device=self.device)
-        t_returns = torch.tensor(ret, dtype=torch.float32, device=self.device)
-        t_advantages = torch.tensor(adv, dtype=torch.float32, device=self.device)
+        adv_t = torch.tensor(adv_norm, dtype=torch.float32, device=self.device)
+        ret_t = torch.tensor(target_np, dtype=torch.float32, device=self.device)
 
-        # Flatten observations and actions across all N UAVs
-        t_obs = torch.tensor(buffer.obs_buf[:valid_len], dtype=torch.float32, device=self.device).view(-1, self.obs_dim)
-        t_act_move = torch.tensor(buffer.act_move_buf[:valid_len], dtype=torch.float32, device=self.device).view(-1, 3)
-        t_act_offload = torch.tensor(buffer.act_offload_buf[:valid_len], dtype=torch.int64, device=self.device).view(-1)
-        t_old_log_probs = torch.tensor(buffer.log_prob_buf[:valid_len], dtype=torch.float32, device=self.device).view(-1)
-        flat_adv = t_advantages.unsqueeze(1).repeat(1, self.num_uavs).view(-1)
-        val_old = torch.tensor(buffer.value_buf[:valid_len], dtype=torch.float32, device=self.device)
+        mb_size = max(1, min(self.batch_size, T))
+        actor_losses: List[float] = []
+        critic_losses: List[float] = []
+        entropies: List[float] = []
+        approx_kls: List[float] = []
+        clip_fracs: List[float] = []
+        actor_gnorms: List[float] = []
+        critic_gnorms: List[float] = []
 
-        self.actor.train()
-        self.critic.train()
+        for _ in range(self.ppo_epochs):
+            indices = np.random.permutation(T)
+            for start in range(0, T, mb_size):
+                mb_idx = indices[start : start + mb_size]
+                if len(mb_idx) == 0:
+                    continue
+                idx_t = torch.tensor(mb_idx, dtype=torch.long, device=self.device)
 
-        num_samples = len(flat_adv)
-        indices = np.arange(num_samples)
+                mb_obs = obs_t[idx_t].reshape(-1, self.obs_dim)
+                mb_acts = acts_t[idx_t].reshape(-1, 3)
+                mb_old_lp = old_lp_t[idx_t].reshape(-1)
+                mb_adv = adv_t[idx_t].unsqueeze(1).expand(-1, self.num_uavs).reshape(-1)
 
-        for _ in range(ppo_epochs):
-            np.random.shuffle(indices)
-            early_break = False
-            for start in range(0, num_samples, batch_size):
-                end = start + batch_size
-                b_idx = indices[start:end]
+                new_lp, ent = self.actor.evaluate_actions(mb_obs, mb_acts)
+                log_ratio = torch.clamp(new_lp - mb_old_lp, -20.0, 20.0)
+                ratio = torch.exp(log_ratio)
 
-                # Evaluate current policy on historical actions
-                new_log_p, entropy = self.actor.evaluate_actions(t_obs[b_idx], t_act_move[b_idx], t_act_offload[b_idx])
-                # Compute PPO importance sampling probability ratio r_t(theta)
-                ratio = torch.exp(new_log_p - t_old_log_probs[b_idx])
-                surr1 = ratio * flat_adv[b_idx]
-                surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * flat_adv[b_idx]
-                actor_loss = -torch.min(surr1, surr2).mean() - self.entropy_coef * entropy.mean()
+                with torch.no_grad():
+                    approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
+                    clip_frac = float(((ratio - 1.0).abs() > self.clip_epsilon).float().mean().item())
+
+                surr1 = ratio * mb_adv
+                surr2 = torch.clamp(ratio, 1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon) * mb_adv
+                policy_loss = -torch.min(surr1, surr2).mean()
+                entropy_mean = ent.mean()
+                total_actor_loss = policy_loss - self.entropy_coef * entropy_mean
 
                 self.actor_opt.zero_grad()
-                actor_loss.backward()
-                nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+                total_actor_loss.backward()
+                a_gnorm = float(nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm).item())
                 self.actor_opt.step()
 
-                # Approximate KL divergence guard against destructive policy collapse
-                with torch.no_grad():
-                    approx_kl = ((ratio - 1.0) - torch.log(ratio + 1e-10)).mean()
-                    if approx_kl.item() > 0.05:
-                        early_break = True
-                        break
-
-            # Critic Clipped Value Loss regression update on global states
-            state_idx = np.arange(len(t_states))
-            np.random.shuffle(state_idx)
-            for s_start in range(0, len(t_states), batch_size):
-                s_end = s_start + batch_size
-                s_b = state_idx[s_start:s_end]
-                val_pred = self.critic(t_states[s_b]).squeeze(-1)
-
-                # PPO Value Clipping to prevent critic destabilization
-                val_pred_clipped = val_old[s_b] + torch.clamp(val_pred - val_old[s_b], -self.clip_eps * 20.0, self.clip_eps * 20.0)
-                vf_loss1 = (val_pred - t_returns[s_b]) ** 2
-                vf_loss2 = (val_pred_clipped - t_returns[s_b]) ** 2
-                critic_loss = 0.5 * torch.max(vf_loss1, vf_loss2).mean()
+                # Critic update on centralized global state
+                mb_states = states_t[idx_t]
+                mb_returns = ret_t[idx_t]
+                val_pred = self.critic(mb_states)
+                critic_loss = 0.5 * ((val_pred - mb_returns) ** 2).mean() * self.value_loss_coef
 
                 self.critic_opt.zero_grad()
                 critic_loss.backward()
-                nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+                c_gnorm = float(nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm).item())
                 self.critic_opt.step()
 
-            if early_break:
-                break
+                actor_losses.append(float(policy_loss.item()))
+                critic_losses.append(float(critic_loss.item()))
+                entropies.append(float(entropy_mean.item()))
+                approx_kls.append(approx_kl)
+                clip_fracs.append(clip_frac)
+                actor_gnorms.append(a_gnorm)
+                critic_gnorms.append(c_gnorm)
 
-    def save_checkpoint(self, path: str):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        torch.save({
-            "actor": self.actor.state_dict(),
-            "critic": self.critic.state_dict(),
-            "actor_opt": self.actor_opt.state_dict(),
-            "critic_opt": self.critic_opt.state_dict(),
+        buf.clear()
+        mean_actor = float(np.mean(actor_losses)) if actor_losses else 0.0
+        mean_critic = float(np.mean(critic_losses)) if critic_losses else 0.0
+        return {
+            "actor_loss": mean_actor,
+            "critic_loss": mean_critic,
+            "policy_loss": mean_actor,
+            "value_loss": mean_critic,
+            "explained_variance": explained_var,
+            "entropy": float(np.mean(entropies)) if entropies else 0.0,
+            "approx_kl": float(np.mean(approx_kls)) if approx_kls else 0.0,
+            "clip_fraction": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
+            "actor_grad_norm": float(np.mean(actor_gnorms)) if actor_gnorms else 0.0,
+            "critic_grad_norm": float(np.mean(critic_gnorms)) if critic_gnorms else 0.0,
+        }
+
+    def save_checkpoint(self, path: str, extra_metadata: Optional[Dict[str, Any]] = None) -> None:
+        state = {
+            "schema_version": NAV_SCHEMA_VERSION,
+            "algorithm": self.algorithm_name,
             "policy_variant": self.policy_variant,
-            "obs_dim": getattr(self, "obs_dim", OBS_DIM),
-            "nav_dim": getattr(self.actor, "nav_dim", NAV_DIM),
-            "offload_dim": getattr(self.actor, "offload_dim", OFFLOAD_DIM),
-        }, path)
+            "obs_dim": int(self.obs_dim),
+            "state_dim": int(self.state_dim),
+            "num_uavs": int(self.num_uavs),
+            "hidden_dim": int(self.hidden_dim),
+            "critic_hidden_dim": int(self.critic_hidden_dim),
+            "action_dim": 3,
+            "action_scale": float(self.action_scale),
+            "has_path_context": bool(self.has_path_context),
+            "sensing_radius": float(self.sensing_radius),
+            "planner_type": self.planner_type,
+            "region_size": float(self.region_size),
+            "voxel_resolution": float(self.voxel_resolution),
+            "reward_mode": self.reward_mode,
+            "return_rms": self.return_rms.state_dict(),
+            "actor_state_dict": self.actor.state_dict(),
+            "critic_state_dict": self.critic.state_dict(),
+            "actor_optimizer": self.actor_opt.state_dict(),
+            "critic_optimizer": self.critic_opt.state_dict(),
+            "extra_metadata": extra_metadata or {},
+        }
+        DeviceManager.safe_save_checkpoint(state, path)
 
-    def load_checkpoint(self, path: str):
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"Checkpoint file not found: {path}")
+    def load_checkpoint(
+        self,
+        path: str,
+        actor_only: bool = False,
+        strict_variant: bool = True,
+    ) -> Dict[str, Any]:
+        ckpt = DeviceManager.safe_load_checkpoint(path, self.device)
+        if not isinstance(ckpt, dict):
+            raise IncompatibleCheckpointError(f"Invalid checkpoint payload in '{path}'.")
 
-        ckpt = torch.load(path, map_location=self.device)
-        actor_state = dict(ckpt["actor"])
-
-        # Guard against incompatible obsolete single-stream checkpoints
-        if "backbone.0.weight" in actor_state and "nav_backbone.0.weight" not in actor_state:
-            raise RuntimeError(
-                f"Incompatible historical checkpoint architecture in {path}. "
-                "This checkpoint was saved with an obsolete single-stream network ('backbone.*') "
-                "prior to the Two-Stream Decoupled Architecture refactoring. "
-                "Direct loading is unsupported; please use retrained Two-Stream checkpoints."
+        schema = ckpt.get("schema_version")
+        if schema != NAV_SCHEMA_VERSION:
+            raise IncompatibleCheckpointError(
+                f"Checkpoint '{path}' has incompatible or legacy schema_version={schema!r} "
+                f"(expected {NAV_SCHEMA_VERSION!r}). Legacy MEC/offloading checkpoints cannot be loaded."
             )
 
-        # Backward compatibility adaptation: 16-dim nav input into canonical 18-dim nav input
-        if "nav_backbone.0.weight" in actor_state:
-            w_ckpt = actor_state["nav_backbone.0.weight"]
-            w_curr = self.actor.nav_backbone[0].weight
-            if w_ckpt.shape != w_curr.shape:
-                if w_ckpt.shape[0] == w_curr.shape[0] and w_ckpt.shape[1] == 16 and w_curr.shape[1] == 18:
-                    adapted_w = torch.zeros_like(w_curr)
-                    adapted_w[:, :16] = w_ckpt
-                    adapted_w[:, 16:] = 0.0
-                    actor_state["nav_backbone.0.weight"] = adapted_w
-                elif w_ckpt.shape[0] == w_curr.shape[0] and w_ckpt.shape[1] == 18 and w_curr.shape[1] == 16:
-                    actor_state["nav_backbone.0.weight"] = w_ckpt[:, :16]
+        algo = ckpt.get("algorithm")
+        if algo != self.algorithm_name:
+            raise IncompatibleCheckpointError(
+                f"Checkpoint '{path}' is for algorithm={algo!r}, expected {self.algorithm_name!r}."
+            )
 
-        self.actor.load_state_dict(actor_state)
-        self.critic.load_state_dict(ckpt["critic"])
-        if "actor_opt" in ckpt:
-            try:
-                self.actor_opt.load_state_dict(ckpt["actor_opt"])
-            except Exception:
-                pass  # Optimizer restart on dimension adaptation
-        if "critic_opt" in ckpt:
-            self.critic_opt.load_state_dict(ckpt["critic_opt"])
-        if "policy_variant" in ckpt:
-            if self.policy_variant != "apf_only":
-                self.policy_variant = ckpt["policy_variant"]
-                self.actor.policy_variant = self.policy_variant
+        actor_sd = ckpt.get("actor_state_dict", {})
+        if any("offload" in k for k in actor_sd.keys()):
+            raise IncompatibleCheckpointError(
+                f"Checkpoint '{path}' contains legacy MEC offloading weights and is incompatible "
+                f"with the navigation-only architecture."
+            )
+
+        ckpt_obs_dim = ckpt.get("obs_dim")
+        ckpt_state_dim = ckpt.get("state_dim")
+        ckpt_num_uavs = ckpt.get("num_uavs")
+        ckpt_hidden = ckpt.get("hidden_dim")
+        ckpt_critic_hidden = ckpt.get("critic_hidden_dim", ckpt_hidden)
+        ckpt_variant = ckpt.get("policy_variant")
+        ckpt_path_ctx = ckpt.get("has_path_context")
+
+        errors = []
+        if ckpt_obs_dim != self.obs_dim:
+            errors.append(f"obs_dim={ckpt_obs_dim} != expected {self.obs_dim}")
+        if ckpt_num_uavs != self.num_uavs:
+            errors.append(f"num_uavs={ckpt_num_uavs} != expected {self.num_uavs}")
+        if ckpt_hidden != self.hidden_dim:
+            errors.append(f"hidden_dim={ckpt_hidden} != expected {self.hidden_dim}")
+        if ckpt_path_ctx is not None and bool(ckpt_path_ctx) != self.has_path_context:
+            errors.append(f"has_path_context={ckpt_path_ctx} != expected {self.has_path_context}")
+        if strict_variant and ckpt_variant != self.policy_variant:
+            errors.append(f"policy_variant={ckpt_variant!r} != expected {self.policy_variant!r}")
+        if not actor_only:
+            if ckpt_state_dim != self.state_dim:
+                errors.append(f"state_dim={ckpt_state_dim} != expected {self.state_dim}")
+            if ckpt_critic_hidden != self.critic_hidden_dim:
+                errors.append(f"critic_hidden_dim={ckpt_critic_hidden} != expected {self.critic_hidden_dim}")
+
+        if errors:
+            raise IncompatibleCheckpointError(
+                f"Incompatible checkpoint '{path}': " + "; ".join(errors)
+            )
+
+        self.actor.load_state_dict(actor_sd, strict=True)
+        if not actor_only and "critic_state_dict" in ckpt:
+            self.critic.load_state_dict(ckpt["critic_state_dict"], strict=True)
+        if "return_rms" in ckpt:
+            self.return_rms.load_state_dict(ckpt["return_rms"])
+        return ckpt
