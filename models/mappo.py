@@ -172,12 +172,13 @@ class CriticNetwork(nn.Module):
 
 
 class RolloutBuffer:
-    """Multi-episode CTDE Rollout Buffer with exact per-episode GAE boundaries."""
+    """Multi-episode & Vectorized Multi-Env CTDE Rollout Buffer with exact GAE boundaries."""
 
-    def __init__(self, obs_dim: int, state_dim: int, num_uavs: int = 4):
+    def __init__(self, obs_dim: int, state_dim: int, num_uavs: int = 4, num_envs: int = 1):
         self.obs_dim = int(obs_dim)
         self.state_dim = int(state_dim)
         self.num_uavs = int(num_uavs)
+        self.num_envs = int(num_envs)
         self.clear()
 
     def clear(self) -> None:
@@ -185,13 +186,14 @@ class RolloutBuffer:
         self.states: List[np.ndarray] = []
         self.actions: List[np.ndarray] = []
         self.log_probs: List[np.ndarray] = []
-        self.rewards: List[float] = []
-        self.dones: List[float] = []
-        self.values: List[float] = []
+        self.rewards: List[Any] = []
+        self.dones: List[Any] = []
+        self.values: List[Any] = []
         self.active_masks: List[np.ndarray] = []
-        self.episode_ends: List[bool] = []
-        self.terminateds: List[bool] = []
-        self.boundary_next_vals: List[float] = []
+        self.episode_ends: List[Any] = []
+        self.terminateds: List[Any] = []
+        self.boundary_next_vals: List[Any] = []
+        self.is_batch_mode: bool = False
         self.advantages: Optional[np.ndarray] = None
         self.returns: Optional[np.ndarray] = None
 
@@ -235,16 +237,57 @@ class RolloutBuffer:
         self.terminateds.append(is_term)
         self.boundary_next_vals.append(b_next)
 
+    def add_batch(
+        self,
+        obs_arr: np.ndarray,
+        states_arr: np.ndarray,
+        acts_arr: np.ndarray,
+        lp_arr: np.ndarray,
+        rewards_arr: np.ndarray,
+        dones_arr: np.ndarray,
+        values_arr: np.ndarray,
+        terms_arr: np.ndarray,
+        next_vals_arr: np.ndarray,
+        active_mask_arr: Optional[np.ndarray] = None,
+    ) -> None:
+        """Stores one vectorized transition across E parallel environments: (E, ...)."""
+        self.is_batch_mode = True
+        self.num_envs = int(obs_arr.shape[0])
+        self.obs.append(np.asarray(obs_arr, dtype=np.float32))
+        self.states.append(np.asarray(states_arr, dtype=np.float32))
+        self.actions.append(np.asarray(acts_arr, dtype=np.float32))
+        self.log_probs.append(np.asarray(lp_arr, dtype=np.float32))
+        self.rewards.append(np.asarray(rewards_arr, dtype=np.float32))
+        self.dones.append(np.asarray(dones_arr, dtype=np.float32))
+        self.values.append(np.asarray(values_arr, dtype=np.float32))
+        self.active_masks.append(
+            np.asarray(active_mask_arr, dtype=np.float32)
+            if active_mask_arr is not None
+            else np.ones((self.num_envs, self.num_uavs), dtype=np.float32)
+        )
+        self.episode_ends.append(np.asarray(dones_arr, dtype=bool))
+        self.terminateds.append(np.asarray(terms_arr, dtype=bool))
+        self.boundary_next_vals.append(np.asarray(next_vals_arr, dtype=np.float32))
+
     def finish_episode(self, last_value: float = 0.0, terminated: bool = False) -> None:
         """Marks the most recently added step as an episode boundary for exact GAE."""
         if not self.rewards:
+            return
+        if self.is_batch_mode:
+            self.episode_ends[-1] = np.ones((self.num_envs,), dtype=bool)
+            self.terminateds[-1] = np.full((self.num_envs,), bool(terminated), dtype=bool)
+            self.boundary_next_vals[-1] = (
+                np.zeros((self.num_envs,), dtype=np.float32)
+                if terminated
+                else np.asarray(last_value, dtype=np.float32).reshape(self.num_envs)
+            )
             return
         self.episode_ends[-1] = True
         self.terminateds[-1] = bool(terminated)
         self.boundary_next_vals[-1] = 0.0 if terminated else float(last_value)
 
     def compute_returns_and_advantages(
-        self, last_value: float = 0.0, gamma: float = 0.99, gae_lambda: float = 0.95
+        self, last_value: Any = 0.0, gamma: float = 0.99, gae_lambda: float = 0.95
     ) -> None:
         T = len(self.rewards)
         if T == 0:
@@ -252,10 +295,39 @@ class RolloutBuffer:
             self.returns = np.zeros(0, dtype=np.float32)
             return
 
+        if self.is_batch_mode:
+            E = self.num_envs
+            rews = np.asarray(self.rewards, dtype=np.float32)       # (T, E)
+            vals = np.asarray(self.values, dtype=np.float32)        # (T, E)
+            ends = np.asarray(self.episode_ends, dtype=bool).copy() # (T, E)
+            terms = np.asarray(self.terminateds, dtype=bool).copy() # (T, E)
+            bnv = np.asarray(self.boundary_next_vals, dtype=np.float32).copy()
+
+            lv_arr = np.broadcast_to(np.asarray(last_value, dtype=np.float32), (E,))
+            for e in range(E):
+                if not ends[-1, e]:
+                    ends[-1, e] = True
+                    terms[-1, e] = False
+                    bnv[-1, e] = float(lv_arr[e])
+
+            adv = np.zeros((T, E), dtype=np.float32)
+            gae = np.zeros((E,), dtype=np.float32)
+            for t in reversed(range(T)):
+                end_t = ends[t]
+                gae = np.where(end_t, 0.0, gae)
+                term_nv = np.where(terms[t], 0.0, bnv[t])
+                next_v = np.where(end_t, term_nv, vals[t + 1] if t + 1 < T else term_nv)
+                delta = rews[t] + gamma * next_v - vals[t]
+                gae = delta + gamma * gae_lambda * gae
+                adv[t] = gae
+
+            self.advantages = adv
+            self.returns = (adv + vals).astype(np.float32)
+            return
+
         adv = np.zeros(T, dtype=np.float32)
         gae = 0.0
 
-        # Ensure final step closes cleanly if caller didn't invoke finish_episode
         end_flags = list(self.episode_ends)
         term_flags = list(self.terminateds)
         next_vals = list(self.boundary_next_vals)
@@ -364,8 +436,27 @@ class MAPPOAgent:
 
     @torch.no_grad()
     def get_value(self, state: np.ndarray) -> float:
-        state_t = torch.tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
+        state_t = torch.as_tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
         return float(self.critic(state_t).squeeze(0).item())
+
+    @torch.no_grad()
+    def get_values_batch(self, state_batch: np.ndarray) -> np.ndarray:
+        state_t = torch.as_tensor(state_batch, dtype=torch.float32, device=self.device)
+        return self.critic(state_t).cpu().numpy().astype(np.float32)
+
+    @torch.no_grad()
+    def select_actions_batch(
+        self, obs_batch: np.ndarray, deterministic: bool = False
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Batched inference over (E, N, obs_dim) -> (acts (E, N, 3), log_probs (E, N))."""
+        obs_arr = np.asarray(obs_batch, dtype=np.float32)
+        orig_shape = obs_arr.shape
+        flat_obs = obs_arr.reshape(-1, self.obs_dim)
+        t_obs = torch.as_tensor(flat_obs, dtype=torch.float32, device=self.device)
+        raw_acts, lp = self.actor.sample_action(t_obs, deterministic=deterministic)
+        raw_np = raw_acts.cpu().numpy().astype(np.float32).reshape(*orig_shape[:-1], 3)
+        lp_np = lp.cpu().numpy().astype(np.float32).reshape(*orig_shape[:-1])
+        return raw_np, lp_np
 
     @torch.no_grad()
     def select_actions(
@@ -378,7 +469,7 @@ class MAPPOAgent:
             raise ValueError(
                 f"Observation dimension mismatch: model expects obs_dim={self.obs_dim}, got {obs_batch.shape[1]}."
             )
-        t_obs = torch.tensor(obs_batch, dtype=torch.float32, device=self.device)
+        t_obs = torch.as_tensor(obs_batch, dtype=torch.float32, device=self.device)
         raw_acts, lp = self.actor.sample_action(t_obs, deterministic=deterministic)
         raw_np = raw_acts.cpu().numpy().astype(np.float32)
         lp_np = lp.cpu().numpy()
@@ -388,7 +479,7 @@ class MAPPOAgent:
             log_probs[j] = float(lp_np[j])
         return actions, log_probs
 
-    def update(self, buffer: Optional[RolloutBuffer] = None) -> Dict[str, float]:
+    def update(self, buffer: Optional[RolloutBuffer] = None, kl_stop_threshold: Optional[float] = None) -> Dict[str, float]:
         buf = buffer if buffer is not None else self.buffer
         T = len(buf)
         if T == 0 or buf.advantages is None or buf.returns is None:
@@ -405,21 +496,27 @@ class MAPPOAgent:
                 "critic_grad_norm": 0.0,
             }
 
-        obs_t = torch.tensor(np.asarray(buf.obs, dtype=np.float32), device=self.device)
-        states_t = torch.tensor(np.asarray(buf.states, dtype=np.float32), device=self.device)
-        acts_t = torch.tensor(np.asarray(buf.actions, dtype=np.float32), device=self.device)
-        old_lp_t = torch.tensor(np.asarray(buf.log_probs, dtype=np.float32), device=self.device)
-        mask_t = (
-            torch.tensor(np.asarray(buf.active_masks, dtype=np.float32), device=self.device)
+        obs_np = np.asarray(buf.obs, dtype=np.float32).reshape(-1, self.num_uavs, self.obs_dim)
+        states_np = np.asarray(buf.states, dtype=np.float32).reshape(-1, self.state_dim)
+        acts_np = np.asarray(buf.actions, dtype=np.float32).reshape(-1, self.num_uavs, 3)
+        lp_np = np.asarray(buf.log_probs, dtype=np.float32).reshape(-1, self.num_uavs)
+        mask_np = (
+            np.asarray(buf.active_masks, dtype=np.float32).reshape(-1, self.num_uavs)
             if buf.active_masks
-            else torch.ones((T, self.num_uavs), dtype=torch.float32, device=self.device)
+            else np.ones((obs_np.shape[0], self.num_uavs), dtype=np.float32)
         )
+        N_steps = obs_np.shape[0]
 
-        adv_np = np.asarray(buf.advantages, dtype=np.float32)
-        ret_np = np.asarray(buf.returns, dtype=np.float32)
-        val_np = np.asarray(buf.values, dtype=np.float32)
+        obs_t = torch.as_tensor(obs_np, device=self.device)
+        states_t = torch.as_tensor(states_np, device=self.device)
+        acts_t = torch.as_tensor(acts_np, device=self.device)
+        old_lp_t = torch.as_tensor(lp_np, device=self.device)
+        mask_t = torch.as_tensor(mask_np, device=self.device)
 
-        # Explained variance prior to update
+        adv_np = np.asarray(buf.advantages, dtype=np.float32).reshape(N_steps)
+        ret_np = np.asarray(buf.returns, dtype=np.float32).reshape(N_steps)
+        val_np = np.asarray(buf.values, dtype=np.float32).reshape(N_steps)
+
         var_y = float(np.var(ret_np))
         explained_var = 0.0 if var_y < 1e-8 else float(1.0 - np.var(ret_np - val_np) / var_y)
 
@@ -434,25 +531,27 @@ class MAPPOAgent:
         else:
             adv_norm = adv_np
 
-        adv_t = torch.tensor(adv_norm, dtype=torch.float32, device=self.device)
-        ret_t = torch.tensor(target_np, dtype=torch.float32, device=self.device)
+        adv_t = torch.as_tensor(adv_norm, dtype=torch.float32, device=self.device)
+        ret_t = torch.as_tensor(target_np, dtype=torch.float32, device=self.device)
 
-        mb_size = max(1, min(self.batch_size, T))
-        actor_losses: List[float] = []
-        critic_losses: List[float] = []
-        entropies: List[float] = []
-        approx_kls: List[float] = []
-        clip_fracs: List[float] = []
-        actor_gnorms: List[float] = []
-        critic_gnorms: List[float] = []
+        mb_size = max(1, min(self.batch_size, N_steps))
+        actor_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        critic_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        ent_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        kl_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        clip_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        agn_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        cgn_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        n_updates = 0
 
         for _ in range(self.ppo_epochs):
-            indices = np.random.permutation(T)
-            for start in range(0, T, mb_size):
-                mb_idx = indices[start : start + mb_size]
-                if len(mb_idx) == 0:
+            perm_t = torch.randperm(N_steps, device=self.device)
+            ep_kl_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+            ep_batches = 0
+            for start in range(0, N_steps, mb_size):
+                idx_t = perm_t[start : start + mb_size]
+                if idx_t.numel() == 0:
                     continue
-                idx_t = torch.tensor(mb_idx, dtype=torch.long, device=self.device)
 
                 mb_obs = obs_t[idx_t].reshape(-1, self.obs_dim)
                 mb_acts = acts_t[idx_t].reshape(-1, 3)
@@ -465,10 +564,6 @@ class MAPPOAgent:
                 log_ratio = torch.clamp(new_lp - mb_old_lp, -20.0, 20.0)
                 ratio = torch.exp(log_ratio)
 
-                with torch.no_grad():
-                    approx_kl = float((((ratio - 1.0) - log_ratio) * mb_mask).sum().item() / m_sum.item())
-                    clip_frac = float((((ratio - 1.0).abs() > self.clip_epsilon).float() * mb_mask).sum().item() / m_sum.item())
-
                 surr1 = ratio * mb_adv
                 surr2 = torch.clamp(ratio, 1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon) * mb_adv
                 policy_loss = -(torch.min(surr1, surr2) * mb_mask).sum() / m_sum
@@ -477,10 +572,9 @@ class MAPPOAgent:
 
                 self.actor_opt.zero_grad()
                 total_actor_loss.backward()
-                a_gnorm = float(nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm).item())
+                a_gnorm = nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
                 self.actor_opt.step()
 
-                # Critic update on centralized global state
                 mb_states = states_t[idx_t]
                 mb_returns = ret_t[idx_t]
                 val_pred = self.critic(mb_states)
@@ -488,31 +582,42 @@ class MAPPOAgent:
 
                 self.critic_opt.zero_grad()
                 critic_loss.backward()
-                c_gnorm = float(nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm).item())
+                c_gnorm = nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
                 self.critic_opt.step()
 
-                actor_losses.append(float(policy_loss.item()))
-                critic_losses.append(float(critic_loss.item()))
-                entropies.append(float(entropy_mean.item()))
-                approx_kls.append(approx_kl)
-                clip_fracs.append(clip_frac)
-                actor_gnorms.append(a_gnorm)
-                critic_gnorms.append(c_gnorm)
+                with torch.no_grad():
+                    mb_kl = (((ratio - 1.0) - log_ratio) * mb_mask).sum() / m_sum
+                    mb_clip = (((ratio - 1.0).abs() > self.clip_epsilon).float() * mb_mask).sum() / m_sum
+                    actor_acc += policy_loss.detach()
+                    critic_acc += critic_loss.detach()
+                    ent_acc += entropy_mean.detach()
+                    kl_acc += mb_kl
+                    ep_kl_acc += mb_kl
+                    clip_acc += mb_clip
+                    agn_acc += a_gnorm
+                    cgn_acc += c_gnorm
+                    n_updates += 1
+                    ep_batches += 1
+
+            if kl_stop_threshold is not None and ep_batches > 0:
+                if float((ep_kl_acc / ep_batches).item()) > float(kl_stop_threshold):
+                    break
 
         buf.clear()
-        mean_actor = float(np.mean(actor_losses)) if actor_losses else 0.0
-        mean_critic = float(np.mean(critic_losses)) if critic_losses else 0.0
+        denom = float(max(1, n_updates))
+        # Single device->CPU synchronization after all epochs complete
+        stats_cpu = torch.stack([actor_acc, critic_acc, ent_acc, kl_acc, clip_acc, agn_acc, cgn_acc]).cpu().numpy() / denom
         return {
-            "actor_loss": mean_actor,
-            "critic_loss": mean_critic,
-            "policy_loss": mean_actor,
-            "value_loss": mean_critic,
+            "actor_loss": float(stats_cpu[0]),
+            "critic_loss": float(stats_cpu[1]),
+            "policy_loss": float(stats_cpu[0]),
+            "value_loss": float(stats_cpu[1]),
             "explained_variance": explained_var,
-            "entropy": float(np.mean(entropies)) if entropies else 0.0,
-            "approx_kl": float(np.mean(approx_kls)) if approx_kls else 0.0,
-            "clip_fraction": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
-            "actor_grad_norm": float(np.mean(actor_gnorms)) if actor_gnorms else 0.0,
-            "critic_grad_norm": float(np.mean(critic_gnorms)) if critic_gnorms else 0.0,
+            "entropy": float(stats_cpu[2]),
+            "approx_kl": float(stats_cpu[3]),
+            "clip_fraction": float(stats_cpu[4]),
+            "actor_grad_norm": float(stats_cpu[5]),
+            "critic_grad_norm": float(stats_cpu[6]),
         }
 
     def save_checkpoint(self, path: str, extra_metadata: Optional[Dict[str, Any]] = None) -> None:

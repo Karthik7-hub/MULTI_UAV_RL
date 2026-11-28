@@ -3,6 +3,12 @@
 Navigation-only authoritative execution pipeline operating in standardized
 normalized action space `[-1, 1]^3` with `v_max=5.0 m/s`, `a_max=2.0 m/s^2`,
 `delta_t=0.5 s`, `reach_tolerance=2.0 m`, and `d_safe=5.0 m`.
+
+Zero-duplicate optimization:
+- Calls `MultiUAVEnv._reset_world()` and `MultiUAVEnv._step_physics()` directly so
+  observations and centralized critic states are built ONCE per step/reset.
+- Uses `PrecomputedPolyline` and single-pass `precomputed_path_devs` +
+  `precomputed_obs_scans` caches across replanning, rewards, actor obs, and critic state.
 """
 
 import time
@@ -12,6 +18,7 @@ import numpy as np
 from config import MasterConfig
 from env.multi_uav_env import MultiUAVEnv
 from env.observation_builder import (
+    PrecomputedPolyline,
     build_navigation_global_state,
     build_navigation_uav_obs,
     compute_path_deviation_and_remaining,
@@ -32,13 +39,7 @@ def combine_guided_movement(
     residual_max_ratio: float = 0.35,
     apply_terminal_damping: bool = True,
 ) -> Dict[str, Any]:
-    """Combines normalized reference command with bounded MAPPO residual correction in [-1, 1]^3.
-
-    Implements:
-        combined_action = ref_action + residual_weight * damping * bounded_correction
-    with L2-norm capping `||combined_action|| <= 1.0`, absorbing arrival lock,
-    no-path safety hold, and exact zero-residual pass-through (`residual_weight == 0.0`).
-    """
+    """Combines normalized reference command with bounded MAPPO residual correction in [-1, 1]^3."""
     ref_arr = np.asarray(ref_action, dtype=np.float32)
     corr_raw = np.asarray(raw_correction, dtype=np.float32)
     max_corr = max(0.0, float(residual_max_ratio))
@@ -100,6 +101,8 @@ class AStarGuidedEnv(MultiUAVEnv):
         residual_max_ratio: Optional[float] = None,
         num_waypoints_k: Optional[int] = None,
         apply_terminal_damping: Optional[bool] = None,
+        lightweight_telemetry: bool = False,
+        build_state: bool = True,
     ):
         cfg = cfg or MasterConfig()
         if planner_type is not None:
@@ -129,8 +132,14 @@ class AStarGuidedEnv(MultiUAVEnv):
         self.num_waypoints_k = int(cfg.planner.num_waypoints_k)
 
         self._guided_controllers_valid = False
+        self._last_path_devs: Dict[int, float] = {}
         self._guided_ready = True
-        super().__init__(cfg=cfg, has_path_context=True)
+        super().__init__(
+            cfg=cfg,
+            has_path_context=True,
+            lightweight_telemetry=lightweight_telemetry,
+            build_state=build_state,
+        )
 
     def _build_planner(
         self,
@@ -164,20 +173,25 @@ class AStarGuidedEnv(MultiUAVEnv):
         abs_exp = int(getattr(self.planner, "abstract_expansions", 0))
         fine_exp = int(getattr(self.planner, "fine_expansions", getattr(self.planner, "last_expansions", 0)))
         used_fallback = bool(getattr(self.planner, "used_fallback", False))
-        region_route = list(getattr(self.planner, "region_route", []))
-        abstract_path = [np.copy(p) for p in getattr(self.planner, "abstract_path", [])]
-        portals_used = [np.copy(p) for p in getattr(self.planner, "portals_used", [])]
+        if not self.lightweight_telemetry:
+            region_route = list(getattr(self.planner, "region_route", []))
+            abstract_path = [np.copy(p) for p in getattr(self.planner, "abstract_path", [])]
+            portals_used = [np.copy(p) for p in getattr(self.planner, "portals_used", [])]
+        else:
+            region_route, abstract_path, portals_used = [], [], []
+            explored = []
 
         if waypoints is None:
             tight_planner = self._build_planner(d_safe_override=0.0, margin_override=self.cfg.physics.obstacle_margin)
-            waypoints, _, explored = tight_planner.plan_path_with_details(start, goal)
+            waypoints, _, explored_fb = tight_planner.plan_path_with_details(start, goal)
             abs_exp += int(getattr(tight_planner, "abstract_expansions", 0))
             fine_exp += int(getattr(tight_planner, "fine_expansions", getattr(tight_planner, "last_expansions", 0)))
             used_fallback = used_fallback or bool(getattr(tight_planner, "used_fallback", False))
-            if waypoints is not None:
+            if waypoints is not None and not self.lightweight_telemetry:
                 region_route = list(getattr(tight_planner, "region_route", []))
                 abstract_path = [np.copy(p) for p in getattr(tight_planner, "abstract_path", [])]
                 portals_used = [np.copy(p) for p in getattr(tight_planner, "portals_used", [])]
+                explored = explored_fb
 
         dt_ms = (time.perf_counter() - t0) * 1000.0
         path_valid = waypoints is not None and len(waypoints) >= 2
@@ -202,11 +216,19 @@ class AStarGuidedEnv(MultiUAVEnv):
 
     def _init_planners_and_controllers(self) -> None:
         self.planner = self._build_planner()
+        self.cold_start_prep_ms: float = float(getattr(self.planner, "cold_start_prep_ms", 0.0))
+        self.graph_memory_bytes: int = int(getattr(self.planner, "graph_memory_bytes", 0))
+        self.static_cache_hit: bool = bool(
+            getattr(self.planner, "static_graph_hit", getattr(self.planner, "static_grid_hit", False))
+        )
+
         self.controllers: Dict[int, PurePursuit3DController] = {}
         self.global_paths: Dict[int, List[np.ndarray]] = {}
         self.path_valid: Dict[int, bool] = {}
         self.planned_path_lengths: Dict[int, float] = {}
         self.planning_times_ms: Dict[int, float] = {}
+        self.cached_query_times_ms: Dict[int, float] = {}
+        self.replanning_times_ms: Dict[int, float] = {j: 0.0 for j in range(self.num_uavs)}
         self.abstract_expansions: Dict[int, int] = {}
         self.fine_expansions: Dict[int, int] = {}
         self.planning_fallbacks: Dict[int, bool] = {}
@@ -217,6 +239,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         self.replanning_counts: Dict[int, int] = {j: 0 for j in range(self.num_uavs)}
         self.stall_counters: Dict[int, int] = {j: 0 for j in range(self.num_uavs)}
         self._prev_rem_path_dist: Dict[int, float] = {}
+        self._last_path_devs = {j: 0.0 for j in range(self.num_uavs)}
         self.reference_actions: Dict[int, np.ndarray] = {}
         self.reference_disps: Dict[int, np.ndarray] = {}
         self.active_wp_indices: Dict[int, int] = {}
@@ -228,6 +251,7 @@ class AStarGuidedEnv(MultiUAVEnv):
             self.path_valid[j] = res["path_valid"]
             self.planned_path_lengths[j] = res["planned_length"]
             self.planning_times_ms[j] = res["planning_time_ms"]
+            self.cached_query_times_ms[j] = res["planning_time_ms"]
             self.abstract_expansions[j] = res["abstract_expansions"]
             self.fine_expansions[j] = res["fine_expansions"]
             self.planning_fallbacks[j] = res["used_fallback"]
@@ -236,18 +260,24 @@ class AStarGuidedEnv(MultiUAVEnv):
             self.portals_used[j] = res["portals_used"]
             self.explored_nodes_map[j] = res["explored_nodes"]
 
-            self.controllers[j] = PurePursuit3DController(
+            ctrl = PurePursuit3DController(
                 waypoints=res["waypoints"],
                 v_max=self.cfg.physics.v_max,
                 lookahead_dist=self.cfg.planner.lookahead_dist,
                 acceptance_radius=self.cfg.physics.reach_tolerance,
                 decel_dist=self.cfg.planner.decel_dist,
+                a_max=self.cfg.physics.a_max,
             )
+            self.controllers[j] = ctrl
             if res["path_valid"]:
-                _, rem = compute_path_deviation_and_remaining(self.positions[j], res["waypoints"], 0)
+                dev, rem = compute_path_deviation_and_remaining(
+                    self.positions[j], res["waypoints"], 0, polyline=ctrl.polyline
+                )
                 self._prev_rem_path_dist[j] = rem
+                self._last_path_devs[j] = dev
             else:
                 self._prev_rem_path_dist[j] = 0.0
+                self._last_path_devs[j] = 0.0
 
         self._guided_controllers_valid = True
         self._refresh_reference_commands()
@@ -279,25 +309,21 @@ class AStarGuidedEnv(MultiUAVEnv):
             self.active_wp_indices[j] = int(wp_idx)
             self.tracker_statuses[j] = trk_status
 
-    def _maybe_replan_uav(self, j: int) -> None:
+    def _maybe_replan_uav(self, j: int, current_dev: float) -> bool:
         if self.arrived_flags[j]:
-            return
-        pos = self.positions[j]
-        wps = self.controllers[j].waypoints
-        dev = 0.0
-        if self.path_valid[j] and len(wps) >= 2:
-            dev, _ = compute_path_deviation_and_remaining(pos, wps, self.active_wp_indices[j])
-
+            return False
         need_replan = (
-            (self.path_valid[j] and dev > self.cfg.planner.replan_deviation_threshold)
+            (self.path_valid[j] and current_dev > self.cfg.planner.replan_deviation_threshold)
             or (self.tracker_statuses.get(j) == "CONTROLLER_STALLED")
             or (self.stall_counters[j] >= self.cfg.planner.stall_steps_threshold)
         )
         if not need_replan:
-            return
+            return False
 
+        pos = self.positions[j]
         res = self._plan_single_uav(pos, self.stations[j])
         self.replanning_counts[j] += 1
+        self.replanning_times_ms[j] += res["planning_time_ms"]
         self.planning_times_ms[j] += res["planning_time_ms"]
         self.abstract_expansions[j] += res["abstract_expansions"]
         self.fine_expansions[j] += res["fine_expansions"]
@@ -308,16 +334,22 @@ class AStarGuidedEnv(MultiUAVEnv):
             self.global_paths[j] = res["waypoints"]
             self.path_valid[j] = True
             self.controllers[j].reset_tracking(res["waypoints"])
-            self.region_routes[j] = res["region_route"]
-            self.abstract_paths[j] = res["abstract_path"]
-            self.portals_used[j] = res["portals_used"]
-            _, rem = compute_path_deviation_and_remaining(pos, res["waypoints"], 0)
+            if not self.lightweight_telemetry:
+                self.region_routes[j] = res["region_route"]
+                self.abstract_paths[j] = res["abstract_path"]
+                self.portals_used[j] = res["portals_used"]
+            dev, rem = compute_path_deviation_and_remaining(
+                pos, res["waypoints"], 0, polyline=self.controllers[j].polyline
+            )
             self._prev_rem_path_dist[j] = rem
+            self._last_path_devs[j] = dev
         else:
             self.global_paths[j] = []
             self.path_valid[j] = False
             self.controllers[j].reset_tracking([])
             self._prev_rem_path_dist[j] = 0.0
+            self._last_path_devs[j] = 0.0
+        return True
 
     def reset(
         self,
@@ -329,7 +361,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         obstacles: Optional[List[Any]] = None,
     ) -> Tuple[Dict[int, np.ndarray], np.ndarray]:
         self._guided_controllers_valid = False
-        super().reset(
+        self._reset_world(
             seed=seed,
             scenario_mode=scenario_mode,
             curriculum_ratio=curriculum_ratio,
@@ -339,12 +371,15 @@ class AStarGuidedEnv(MultiUAVEnv):
         )
         if getattr(self, "_guided_ready", False):
             self._init_planners_and_controllers()
-        return self._get_observations(), self._get_global_state()
+        state = self._get_global_state() if self.build_state else np.zeros(self.state_dim, dtype=np.float32)
+        return self._get_observations(), state
 
     def _get_observations(self) -> Dict[int, np.ndarray]:
         rem_time = max(0.0, float(self.episode_length - self.current_step)) / max(1.0, float(self.episode_length))
         peer_alive = {j: not self.collided_uavs.get(j, False) for j in range(self.num_uavs)}
         controllers_ready = getattr(self, "_guided_controllers_valid", False)
+        scans = self._last_obs_scans
+        devs = self._last_path_devs
         return {
             j: build_navigation_uav_obs(
                 spec=self.obs_spec,
@@ -352,7 +387,7 @@ class AStarGuidedEnv(MultiUAVEnv):
                 positions=self.positions,
                 velocities=self.velocities,
                 goal_pos=self.stations[j],
-                obstacles=self.active_obstacles,
+                obstacles=self._obs_table,
                 arrived=self.arrived_flags.get(j, False),
                 remaining_time_frac=rem_time,
                 waypoints=self.controllers[j].waypoints if controllers_ready else [],
@@ -360,6 +395,8 @@ class AStarGuidedEnv(MultiUAVEnv):
                 ref_disp=self.reference_disps.get(j, np.zeros(3, dtype=np.float32)) if controllers_ready else np.zeros(3, dtype=np.float32),
                 path_valid=self.path_valid.get(j, False) if controllers_ready else False,
                 peer_alive=peer_alive,
+                precomputed_obs_scan=scans.get(j),
+                precomputed_path_dev=devs.get(j, 0.0) if controllers_ready else 0.0,
             )
             for j in range(self.num_uavs)
         }
@@ -372,7 +409,7 @@ class AStarGuidedEnv(MultiUAVEnv):
             positions=self.positions,
             velocities=self.velocities,
             goals=self.stations,
-            obstacles=self.active_obstacles,
+            obstacles=self._obs_table,
             arrived_map=self.arrived_flags,
             collided_map=self.collided_uavs,
             remaining_time_frac=rem_time,
@@ -381,6 +418,8 @@ class AStarGuidedEnv(MultiUAVEnv):
             active_wp_map=self.active_wp_indices if controllers_ready else None,
             ref_disps=self.reference_disps if controllers_ready else None,
             path_valid_map=self.path_valid if controllers_ready else None,
+            precomputed_obs_scans=self._last_obs_scans,
+            precomputed_path_devs=self._last_path_devs if controllers_ready else None,
         )
 
     def step(
@@ -390,7 +429,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         p_cfg = self.cfg.physics
         r_cfg = self.cfg.rewards
         max_disp = p_cfg.v_max * p_cfg.delta_t
-        prev_positions = {j: np.copy(self.positions[j]) for j in range(self.num_uavs)}
+        prev_positions = {j: self.positions[j].copy() for j in range(self.num_uavs)}
         prev_dists = {j: float(np.linalg.norm(prev_positions[j] - self.stations[j])) for j in range(self.num_uavs)}
 
         applied_actions: Dict[int, np.ndarray] = {}
@@ -412,7 +451,8 @@ class AStarGuidedEnv(MultiUAVEnv):
             cmd_records[j] = comb
             applied_actions[j] = comb["combined_action"]
 
-        _, _, total_reward, base_done, info = super().step(applied_actions)
+        # Single physics transition (zero duplicate obs/global_state build!)
+        total_reward, base_done, info = self._step_physics(applied_actions)
 
         executed_disps: Dict[int, np.ndarray] = {}
         path_deviations: Dict[int, float] = {}
@@ -420,6 +460,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         ablation_delta = 0.0
         comp_path_prog_sum = 0.0
         comp_dev_sum = 0.0
+        is_corridor = (r_cfg.reward_mode == "corridor_ablation")
 
         for j in range(self.num_uavs):
             exec_disp = (self.positions[j] - prev_positions[j]).astype(np.float32)
@@ -432,21 +473,33 @@ class AStarGuidedEnv(MultiUAVEnv):
             else:
                 self.stall_counters[j] = 0
 
-            pre_replan_count = self.replanning_counts[j]
-            self._maybe_replan_uav(j)
-            replanned_this_step = self.replanning_counts[j] > pre_replan_count
-
-            wps = self.controllers[j].waypoints
+            # Compute deviation ONCE via cached polyline before checking replanning
+            ctrl = self.controllers[j]
+            wps = ctrl.waypoints
             if self.path_valid.get(j, False) and len(wps) >= 2:
                 dev_m, rem_m = compute_path_deviation_and_remaining(
-                    self.positions[j], wps, self.active_wp_indices.get(j, 0)
+                    self.positions[j], wps, self.active_wp_indices.get(j, 0), polyline=ctrl.polyline
                 )
+            else:
+                dev_m, rem_m = 0.0, 0.0
+
+            replanned_this_step = self._maybe_replan_uav(j, dev_m)
+            if replanned_this_step:
+                wps = self.controllers[j].waypoints
+                if self.path_valid.get(j, False) and len(wps) >= 2:
+                    dev_m = self._last_path_devs[j]
+                    rem_m = self._prev_rem_path_dist[j]
+                else:
+                    dev_m, rem_m = 0.0, 0.0
+
+            if self.path_valid.get(j, False) and len(wps) >= 2:
                 path_deviations[j] = dev_m
+                self._last_path_devs[j] = dev_m
                 path_progress[j] = float(self.active_wp_indices.get(j, 0)) / float(max(1, len(wps) - 1))
                 delta_rem = 0.0 if replanned_this_step else (self._prev_rem_path_dist[j] - rem_m)
                 self._prev_rem_path_dist[j] = rem_m
 
-                if r_cfg.reward_mode == "corridor_ablation":
+                if is_corridor:
                     r_pp = r_cfg.w_path_progress * delta_rem
                     r_dv = r_cfg.w_deviation * max(0.0, dev_m - r_cfg.deviation_tolerance)
                     info["individual_rewards"][j] = float(info["individual_rewards"][j] + r_pp + r_dv)
@@ -455,36 +508,45 @@ class AStarGuidedEnv(MultiUAVEnv):
                     ablation_delta += r_pp + r_dv
             else:
                 path_deviations[j] = 0.0
+                self._last_path_devs[j] = 0.0
                 path_progress[j] = 0.0
 
-        if r_cfg.reward_mode == "corridor_ablation":
+        if is_corridor:
             total_reward = float(total_reward + ablation_delta)
         info["reward_components"]["path_progress"] = float(comp_path_prog_sum)
         info["reward_components"]["deviation"] = float(comp_dev_sum)
 
+        # Advance reference controller first, then build obs + state ONCE
         self._refresh_reference_commands()
         obs = self._get_observations()
-        state = self._get_global_state()
+        state = self._get_global_state() if self.build_state else np.zeros(self.state_dim, dtype=np.float32)
 
-        info["reference_disps"] = {j: (cmd_records[j]["reference_action"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
-        info["learned_corrections"] = {j: (cmd_records[j]["bounded_correction"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
-        info["weighted_corrections"] = {j: (cmd_records[j]["weighted_correction"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
-        info["combined_disps"] = {j: (cmd_records[j]["combined_action"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
-        info["executed_disps"] = {j: executed_disps[j].copy() for j in range(self.num_uavs)}
-        info["path_deviations"] = path_deviations
-        info["path_progress"] = path_progress
-        info["active_waypoints"] = dict(self.active_wp_indices)
-        info["tracker_statuses"] = dict(self.tracker_statuses)
-        info["replanning_counts"] = dict(self.replanning_counts)
-        info["planning_fallbacks"] = dict(self.planning_fallbacks)
-        info["abstract_expansions"] = dict(self.abstract_expansions)
-        info["fine_expansions"] = dict(self.fine_expansions)
-        info["planning_times_ms"] = dict(self.planning_times_ms)
-        info["planned_path_lengths"] = dict(self.planned_path_lengths)
-        info["region_routes"] = {j: list(self.region_routes[j]) for j in range(self.num_uavs)}
-        info["abstract_paths"] = {j: [np.copy(p) for p in self.abstract_paths[j]] for j in range(self.num_uavs)}
-        info["portals_used"] = {j: [np.copy(p) for p in self.portals_used[j]] for j in range(self.num_uavs)}
         info["effective_residual_weight"] = self.residual_weight
         info["planner_type"] = self.planner_type
+        info["cold_start_prep_ms"] = self.cold_start_prep_ms
+        info["graph_memory_bytes"] = self.graph_memory_bytes
+        info["static_cache_hit"] = self.static_cache_hit
+
+        if not self.lightweight_telemetry:
+            info["reference_disps"] = {j: (cmd_records[j]["reference_action"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
+            info["learned_corrections"] = {j: (cmd_records[j]["bounded_correction"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
+            info["weighted_corrections"] = {j: (cmd_records[j]["weighted_correction"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
+            info["combined_disps"] = {j: (cmd_records[j]["combined_action"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}
+            info["executed_disps"] = {j: executed_disps[j].copy() for j in range(self.num_uavs)}
+            info["path_deviations"] = path_deviations
+            info["path_progress"] = path_progress
+            info["active_waypoints"] = dict(self.active_wp_indices)
+            info["tracker_statuses"] = dict(self.tracker_statuses)
+            info["replanning_counts"] = dict(self.replanning_counts)
+            info["replanning_times_ms"] = dict(self.replanning_times_ms)
+            info["cached_query_times_ms"] = dict(self.cached_query_times_ms)
+            info["planning_fallbacks"] = dict(self.planning_fallbacks)
+            info["abstract_expansions"] = dict(self.abstract_expansions)
+            info["fine_expansions"] = dict(self.fine_expansions)
+            info["planning_times_ms"] = dict(self.planning_times_ms)
+            info["planned_path_lengths"] = dict(self.planned_path_lengths)
+            info["region_routes"] = {j: list(self.region_routes[j]) for j in range(self.num_uavs)}
+            info["abstract_paths"] = {j: [np.copy(p) for p in self.abstract_paths[j]] for j in range(self.num_uavs)}
+            info["portals_used"] = {j: [np.copy(p) for p in self.portals_used[j]] for j in range(self.num_uavs)}
 
         return obs, state, total_reward, base_done, info

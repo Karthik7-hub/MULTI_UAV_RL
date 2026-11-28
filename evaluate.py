@@ -1,24 +1,26 @@
 """Fair Multi-Seed Comparative Benchmark Suite for Navigation-Only Multi-UAV Systems.
 
-Evaluates all 10 navigation methods under IDENTICAL seeds, obstacle layouts,
-starts/destinations, 3D bounds, Zeng propulsion aerodynamics, and continuous safety
-filtering:
-  Classical: `astar`, `hpa`, `rrt_star`, `sapf`
+Evaluates navigation methods under IDENTICAL seeds, obstacle layouts, starts/destinations,
+3D bounds, Zeng propulsion aerodynamics, and continuous safety filtering:
+  Classical: `astar`, `hpa`, `astar_orca`, `rrt_star`, `sapf`
   Pure RL  : `mappo_pure`, `ippo`, `maddpg`, `cppo`
-  Hybrid   : `astar_mappo`, `hpa_mappo`
+  Hybrid   : `astar_mappo`, `hpa_mappo` (supports `--residual_mode trained|zero|random|untrained`)
 
-Outputs:
-- Per-episode raw CSV (`benchmark_episodes.csv`)
-- Mean / Std / 95% CI summary CSV across seeds (`benchmark_summary.csv`)
-- Raw per-step, per-agent 3D trajectory trace CSV (`benchmark_trajectories.csv`)
-- Verification of strict checkpoint compatibility (`IncompatibleCheckpointError`) unless
-  `--allow_untrained_smoke` is explicitly passed for architecture smoke testing.
+Outputs (`<output_dir>/benchmarks/`):
+- `benchmark_episodes.csv`: Per-episode raw metrics with full safety/kinematic/planner breakdown
+- `benchmark_summary.csv`: Mean / Std / 95% CI + Success-Only efficiency + SPL + failure counts
+- `benchmark_trajectories.csv`: Step-by-step per-agent 3D trajectory trace
+- `benchmark_manifest.json`: Git commit, checkpoint SHA-256 hashes, seeds, config, and hardware metadata
 """
 
 import argparse
+from dataclasses import asdict
 import csv
+import hashlib
+import json
 import math
 import os
+import subprocess
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
@@ -30,7 +32,6 @@ from models import (
     AStarORCABaseline,
     CPPOAgent,
     HPABaseline,
-    HybridAStarMAPPONavigator,
     IncompatibleCheckpointError,
     IPPOAgent,
     MADDPGAgent,
@@ -67,7 +68,7 @@ ALL_BENCHMARK_METHODS = [
 METHOD_DISPLAY = {
     "astar": "Flat 3D A* + Pure Pursuit",
     "hpa": "Portal 3D HPA* + Pure Pursuit",
-    "astar_orca": "3D A* + ORCA (Cooperative)",
+    "astar_orca": "3D A* + ORCA (RVO2-3D)",
     "rrt_star": "3D RRT* + Pure Pursuit",
     "sapf": "3D SAPF (APF)",
     "mappo_pure": "Pure MAPPO (CTDE)",
@@ -79,15 +80,39 @@ METHOD_DISPLAY = {
 }
 
 
+def _file_sha256(path: Optional[str]) -> Optional[str]:
+    if not path or not os.path.exists(str(path)):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _git_provenance() -> Dict[str, Any]:
+    info: Dict[str, Any] = {"git_commit": None, "git_branch": None, "git_dirty": None}
+    try:
+        info["git_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+        info["git_branch"] = subprocess.check_output(["git", "branch", "--show-current"], stderr=subprocess.DEVNULL).decode().strip()
+        st = subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL).decode().strip()
+        info["git_dirty"] = bool(len(st) > 0)
+    except Exception:
+        pass
+    return info
+
+
 def _mean_std_ci(vals: List[float]) -> Tuple[float, float, float]:
     clean = [float(v) for v in vals if v is not None and not math.isnan(float(v))]
     if not clean:
         return float("nan"), float("nan"), float("nan")
     arr = np.asarray(clean, dtype=np.float64)
-    mean = float(np.mean(arr))
-    std = float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0
-    ci95 = float(1.96 * std / math.sqrt(len(arr))) if len(arr) > 1 else 0.0
-    return mean, std, ci95
+    m = float(arr.mean())
+    if len(arr) < 2:
+        return m, 0.0, 0.0
+    s = float(arr.std(ddof=1))
+    ci = 1.96 * s / math.sqrt(len(arr))
+    return m, s, ci
 
 
 def _load_or_init_agent(
@@ -96,13 +121,18 @@ def _load_or_init_agent(
     cfg: MasterConfig,
     ckpt_map: Dict[str, Optional[str]],
     allow_untrained_smoke: bool,
+    residual_mode: str,
     device: str,
-) -> Tuple[Any, bool]:
-    """Loads strictly verified checkpoint for RL method or fails loudly if missing."""
-    ckpt_path = ckpt_map.get(method)
-    is_untrained = False
+) -> Tuple[Any, str]:
+    """Loads strictly verified checkpoint or returns explicit ablation controller."""
+    is_hybrid = method in ("astar_mappo", "hpa_mappo")
+    if is_hybrid and residual_mode in ("zero", "random"):
+        return residual_mode, residual_mode
 
-    if not ckpt_path or not os.path.exists(str(ckpt_path)):
+    ckpt_path = ckpt_map.get(method)
+    is_untrained = (is_hybrid and residual_mode == "untrained")
+
+    if not is_untrained and (not ckpt_path or not os.path.exists(str(ckpt_path))):
         if not allow_untrained_smoke:
             raise FileNotFoundError(
                 f"Missing checkpoint for RL method '{method}' (got path={ckpt_path!r}). "
@@ -112,87 +142,84 @@ def _load_or_init_agent(
 
     if method == "mappo_pure":
         agent = MAPPOAgent(
-            obs_dim=env.obs_dim,
-            state_dim=env.state_dim,
-            num_uavs=env.num_uavs,
-            hidden_dim=cfg.mappo.hidden_dim,
-            critic_hidden_dim=cfg.mappo.critic_hidden_dim,
-            v_max=cfg.physics.v_max,
-            delta_t=cfg.physics.delta_t,
-            policy_variant="pure",
-            has_path_context=False,
-            device=device,
+            obs_dim=env.obs_dim, state_dim=env.state_dim, num_uavs=env.num_uavs,
+            hidden_dim=cfg.mappo.hidden_dim, critic_hidden_dim=cfg.mappo.critic_hidden_dim,
+            v_max=cfg.physics.v_max, delta_t=cfg.physics.delta_t,
+            policy_variant="pure", has_path_context=False, device=device,
         )
         if not is_untrained:
             agent.load_checkpoint(ckpt_path, actor_only=True, strict_variant=True)
-        return agent, is_untrained
+        return agent, ("untrained" if is_untrained else "trained")
 
     if method == "ippo":
         agent = IPPOAgent(
-            obs_dim=env.obs_dim,
-            num_uavs=env.num_uavs,
-            hidden_dim=cfg.mappo.hidden_dim,
-            critic_hidden_dim=cfg.mappo.critic_hidden_dim,
-            v_max=cfg.physics.v_max,
-            delta_t=cfg.physics.delta_t,
-            device=device,
+            obs_dim=env.obs_dim, num_uavs=env.num_uavs,
+            hidden_dim=cfg.mappo.hidden_dim, critic_hidden_dim=cfg.mappo.critic_hidden_dim,
+            v_max=cfg.physics.v_max, delta_t=cfg.physics.delta_t, device=device,
         )
         if not is_untrained:
             agent.load_checkpoint(ckpt_path, actor_only=True)
-        return agent, is_untrained
+        return agent, ("untrained" if is_untrained else "trained")
 
     if method == "maddpg":
         agent = MADDPGAgent(
-            obs_dim=env.obs_dim,
-            state_dim=env.state_dim,
-            num_uavs=env.num_uavs,
-            hidden_dim=cfg.mappo.hidden_dim,
-            critic_hidden_dim=cfg.mappo.critic_hidden_dim,
-            v_max=cfg.physics.v_max,
-            delta_t=cfg.physics.delta_t,
-            device=device,
+            obs_dim=env.obs_dim, state_dim=env.state_dim, num_uavs=env.num_uavs,
+            hidden_dim=cfg.mappo.hidden_dim, critic_hidden_dim=cfg.mappo.critic_hidden_dim,
+            v_max=cfg.physics.v_max, delta_t=cfg.physics.delta_t, device=device,
         )
         if not is_untrained:
             agent.load_checkpoint(ckpt_path, actor_only=True)
-        return agent, is_untrained
+        return agent, ("untrained" if is_untrained else "trained")
 
     if method == "cppo":
         agent = CPPOAgent(
-            state_dim=env.state_dim,
-            num_uavs=env.num_uavs,
-            hidden_dim=cfg.mappo.hidden_dim,
-            critic_hidden_dim=cfg.mappo.critic_hidden_dim,
-            v_max=cfg.physics.v_max,
-            delta_t=cfg.physics.delta_t,
-            device=device,
+            state_dim=env.state_dim, num_uavs=env.num_uavs,
+            hidden_dim=cfg.mappo.hidden_dim, critic_hidden_dim=cfg.mappo.critic_hidden_dim,
+            v_max=cfg.physics.v_max, delta_t=cfg.physics.delta_t, device=device,
         )
         if not is_untrained:
             agent.load_checkpoint(ckpt_path, actor_only=True)
-        return agent, is_untrained
+        return agent, ("untrained" if is_untrained else "trained")
 
-    if method in ("astar_mappo", "hpa_mappo"):
+    if is_hybrid:
         variant = "astar_residual" if method == "astar_mappo" else "hpa_residual"
         agent = MAPPOAgent(
-            obs_dim=env.obs_dim,
-            state_dim=env.state_dim,
-            num_uavs=env.num_uavs,
-            hidden_dim=cfg.mappo.hidden_dim,
-            critic_hidden_dim=cfg.mappo.critic_hidden_dim,
-            v_max=cfg.physics.v_max,
-            delta_t=cfg.physics.delta_t,
-            policy_variant=variant,
-            action_scale=cfg.perception.residual_max_ratio,
-            has_path_context=True,
-            device=device,
+            obs_dim=env.obs_dim, state_dim=env.state_dim, num_uavs=env.num_uavs,
+            hidden_dim=cfg.mappo.hidden_dim, critic_hidden_dim=cfg.mappo.critic_hidden_dim,
+            v_max=cfg.physics.v_max, delta_t=cfg.physics.delta_t,
+            policy_variant=variant, action_scale=cfg.perception.residual_max_ratio,
+            has_path_context=True, device=device,
         )
         if not is_untrained:
             agent.load_checkpoint(ckpt_path, actor_only=True, strict_variant=True)
-        return agent, is_untrained
+        return agent, ("untrained" if is_untrained else "trained")
 
     raise ValueError(f"Unsupported RL method {method!r}")
 
 
+def _build_env_for_method(method: str, args: argparse.Namespace) -> Tuple[MasterConfig, MultiUAVEnv]:
+    cfg = get_preset_config(args.preset, num_uavs=args.num_uavs)
+    cfg.perception.allow_single_uav_diagnostic = bool(args.allow_single_uav_diagnostic)
+    cfg.mappo.episode_length = int(args.episode_length)
+    cfg.mappo.hidden_dim = int(args.hidden_dim)
+    cfg.mappo.critic_hidden_dim = int(args.critic_hidden_dim)
+    cfg.planner.region_size = float(args.region_size)
+    cfg.planner.voxel_resolution = float(args.voxel_res)
+    cfg.perception.sensing_radius = float(args.sensing_radius)
+    cfg.perception.residual_weight = float(args.residual_weight)
+    cfg.perception.residual_max_ratio = float(args.residual_max_ratio)
+
+    if method in ("astar_mappo", "hpa_mappo"):
+        ptype = "hpa" if method == "hpa_mappo" else "astar"
+        res_w = 0.0 if args.residual_mode == "zero" else float(args.residual_weight)
+        env = AStarGuidedEnv(cfg=cfg, planner_type=ptype, residual_weight=res_w)
+    else:
+        env = MultiUAVEnv(cfg=cfg, has_path_context=False)
+    return cfg, env
+
+
 def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
+    t_bench0 = time.perf_counter()
     set_global_seeds(args.base_seed)
     os.makedirs(args.output_dir, exist_ok=True)
     bench_dir = os.path.join(args.output_dir, "benchmarks")
@@ -206,68 +233,54 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
         "astar_mappo": args.ckpt_astar_mappo,
         "hpa_mappo": args.ckpt_hpa_mappo,
     }
-
     test_seeds = [int(args.base_seed) + i * 7 for i in range(int(args.num_episodes))]
     ep_rows: List[Dict[str, Any]] = []
     traj_rows: List[Dict[str, Any]] = []
+    last_cfg: Optional[MasterConfig] = None
 
     for method in args.methods:
-        cfg = get_preset_config(args.preset)
-        cfg.physics.num_uavs = int(args.num_uavs)
-        cfg.perception.allow_single_uav_diagnostic = bool(args.allow_single_uav_diagnostic)
-        cfg.perception.sensing_radius = float(args.sensing_radius)
-        cfg.perception.residual_weight = float(args.residual_weight)
-        cfg.perception.residual_max_ratio = float(args.residual_max_ratio)
-        cfg.planner.region_size = float(args.region_size)
-        cfg.planner.voxel_resolution = float(args.voxel_res)
-        cfg.mappo.episode_length = int(args.episode_length)
-        cfg.mappo.hidden_dim = int(args.hidden_dim)
-        cfg.mappo.critic_hidden_dim = int(args.critic_hidden_dim)
+        cfg, env = _build_env_for_method(method, args)
+        last_cfg = cfg
 
-        if method in ("astar_mappo", "hpa_mappo"):
-            ptype = "hpa" if method == "hpa_mappo" else "astar"
-            cfg.planner.planner_type = ptype
-            env = AStarGuidedEnv(cfg=cfg, planner_type=ptype, residual_weight=args.residual_weight)
-        else:
-            env = MultiUAVEnv(cfg=cfg, has_path_context=False)
-
-        agent_or_base: Any = None
-        is_untrained = False
         if method == "astar":
-            agent_or_base = AStarBaseline(env, planner_type="astar")
+            agent_or_base = AStarBaseline(env, grid_res=args.voxel_res, planner_type="astar")
+            mode_tag = "classical"
         elif method == "hpa":
-            agent_or_base = HPABaseline(env)
+            agent_or_base = HPABaseline(env, grid_res=args.voxel_res, region_size=args.region_size)
+            mode_tag = "classical"
         elif method == "astar_orca":
-            agent_or_base = AStarORCABaseline(env)
+            agent_or_base = AStarORCABaseline(env, grid_res=args.voxel_res)
+            mode_tag = "classical"
         elif method == "rrt_star":
             agent_or_base = RRTStarBaseline(env)
+            mode_tag = "classical"
         elif method == "sapf":
             agent_or_base = SAPFBaseline(env)
+            mode_tag = "classical"
         else:
-            agent_or_base, is_untrained = _load_or_init_agent(
-                method, env, cfg, ckpt_map, args.allow_untrained_smoke, args.device
+            agent_or_base, mode_tag = _load_or_init_agent(
+                method, env, cfg, ckpt_map, args.allow_untrained_smoke, args.residual_mode, args.device
             )
 
-        label = METHOD_DISPLAY.get(method, method) + (" (Untrained Smoke)" if is_untrained else "")
-        print(f"[Benchmark] Evaluating {label} on preset={args.preset} ({len(test_seeds)} seeds)...")
+        suffix_map = {
+            "untrained": " (Untrained)",
+            "zero": " (Zero Residual)",
+            "random": " (Random Residual)",
+        }
+        label = METHOD_DISPLAY.get(method, method) + suffix_map.get(mode_tag, "")
+        print(f"[Benchmark] Evaluating {label} on preset={args.preset} mode={args.scenario_mode} ({len(test_seeds)} seeds)...")
 
         for ep_idx, ep_seed in enumerate(test_seeds):
-            t_reset0 = time.perf_counter()
+            noise_rng = np.random.RandomState(ep_seed + 991)
             obs, state = env.reset(seed=ep_seed, scenario_mode=args.scenario_mode)
             if method in ("astar", "hpa", "astar_orca", "rrt_star", "sapf"):
                 agent_or_base.reset()
-            reset_ms = (time.perf_counter() - t_reset0) * 1000.0
 
-            # Log initial positions at step 0 cleanly for first two test episodes
             if ep_idx < args.save_traj_episodes:
                 for j in range(env.num_uavs):
                     traj_rows.append({
-                        "method": method,
-                        "preset": args.preset,
-                        "scenario_mode": args.scenario_mode,
-                        "episode_seed": ep_seed,
-                        "step": 0,
-                        "uav_id": j,
+                        "method": method, "preset": args.preset, "scenario_mode": args.scenario_mode,
+                        "episode_seed": ep_seed, "step": 0, "uav_id": j,
                         "x": round(float(env.positions[j][0]), 4),
                         "y": round(float(env.positions[j][1]), 4),
                         "z": round(float(env.positions[j][2]), 4),
@@ -277,10 +290,12 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
                         "arrived": 0,
                     })
 
-            ep_obs_cols = 0
-            ep_peer_cols = 0
-            ep_min_obs_c = 50.0
-            ep_min_peer_d = 100.0
+            ep_obs_cols = ep_peer_cols = 0
+            ep_phys_obs_cols = ep_phys_peer_cols = 0
+            ep_margin_viols = ep_prev_cols = 0
+            ep_vel_viols = ep_acc_viols = ep_emerg_brake = 0
+            ep_max_speed = ep_max_accel = 0.0
+            ep_min_obs_c, ep_min_peer_d = 50.0, 100.0
             inf_times_ms: List[float] = []
             last_info: Dict[str, Any] = {}
 
@@ -288,30 +303,38 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
                 t_inf0 = time.perf_counter()
                 if method in ("astar", "hpa", "astar_orca", "rrt_star", "sapf"):
                     actions = agent_or_base.select_actions(obs)
+                elif mode_tag == "zero":
+                    actions = {j: np.zeros(3, dtype=np.float32) for j in range(env.num_uavs)}
+                elif mode_tag == "random":
+                    actions = {j: noise_rng.uniform(-1.0, 1.0, size=3).astype(np.float32) for j in range(env.num_uavs)}
                 elif method == "cppo":
                     actions, _, _ = agent_or_base.select_actions(state, deterministic=True)
                 elif method == "maddpg":
                     actions = agent_or_base.select_actions(obs, deterministic=True)
                 else:
                     actions, _ = agent_or_base.select_actions(obs, deterministic=True)
-                inf_ms = (time.perf_counter() - t_inf0) * 1000.0
-                inf_times_ms.append(inf_ms)
+                inf_times_ms.append((time.perf_counter() - t_inf0) * 1000.0)
 
                 obs, state, _, done, last_info = env.step(actions)
                 ep_obs_cols += int(last_info.get("actual_obstacle_collisions", 0))
                 ep_peer_cols += int(last_info.get("actual_peer_collisions", 0))
+                ep_phys_obs_cols += int(last_info.get("physical_obstacle_collisions", 0))
+                ep_phys_peer_cols += int(last_info.get("physical_peer_collisions", 0))
+                ep_margin_viols += int(last_info.get("safety_margin_violations", 0))
+                ep_prev_cols += int(last_info.get("prevented_collisions", 0))
+                ep_vel_viols += int(last_info.get("velocity_limit_violations", 0))
+                ep_acc_viols += int(last_info.get("acceleration_limit_violations", 0))
+                ep_emerg_brake += int(last_info.get("emergency_braking_events", 0))
+                ep_max_speed = max(ep_max_speed, float(last_info.get("max_executed_speed", 0.0)))
+                ep_max_accel = max(ep_max_accel, float(last_info.get("max_executed_accel", 0.0)))
                 ep_min_obs_c = min(ep_min_obs_c, float(last_info.get("min_obstacle_clearance", 50.0)))
                 ep_min_peer_d = min(ep_min_peer_d, float(last_info.get("min_inter_uav_separation", 100.0)))
 
                 if ep_idx < args.save_traj_episodes:
                     for j in range(env.num_uavs):
                         traj_rows.append({
-                            "method": method,
-                            "preset": args.preset,
-                            "scenario_mode": args.scenario_mode,
-                            "episode_seed": ep_seed,
-                            "step": step_idx + 1,
-                            "uav_id": j,
+                            "method": method, "preset": args.preset, "scenario_mode": args.scenario_mode,
+                            "episode_seed": ep_seed, "step": step_idx + 1, "uav_id": j,
                             "x": round(float(env.positions[j][0]), 4),
                             "y": round(float(env.positions[j][1]), 4),
                             "z": round(float(env.positions[j][2]), 4),
@@ -320,57 +343,57 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
                             "goal_z": round(float(env.stations[j][2]), 4),
                             "arrived": 1 if env.arrived_flags[j] else 0,
                         })
-
                 if done:
                     break
 
-            # Global planning & expansion telemetry
+            # Extract planner timing & cache memory cleanly
+            cold_ms = query_ms = replan_ms = total_plan_ms = mem_kb = cache_hit_pct = 0.0
+            planned_len = 0.0
+            abs_exp = fine_exp = replan_cnt = 0
+            fb_rate = 0.0
             if isinstance(env, AStarGuidedEnv):
-                plan_ms = float(sum(env.planning_times_ms.values()))
+                cold_ms = float(getattr(env, "cold_start_prep_ms", 0.0))
+                query_ms = float(sum(env.cached_query_times_ms.values()))
+                replan_ms = float(sum(env.replanning_times_ms.values()))
+                total_plan_ms = float(sum(env.planning_times_ms.values()))
+                mem_kb = float(getattr(env, "graph_memory_bytes", 0)) / 1024.0
+                cache_hit_pct = 100.0 if getattr(env, "static_cache_hit", False) else 0.0
                 planned_len = float(sum(env.planned_path_lengths.values()))
                 abs_exp = int(sum(env.abstract_expansions.values()))
                 fine_exp = int(sum(env.fine_expansions.values()))
                 replan_cnt = int(sum(env.replanning_counts.values()))
                 fb_rate = 100.0 if any(env.planning_fallbacks.values()) else 0.0
             elif method in ("astar", "hpa", "astar_orca"):
-                plan_ms = float(sum(agent_or_base.planning_times_ms.values()))
+                cold_ms = float(getattr(agent_or_base, "cold_start_prep_ms", 0.0))
+                query_ms = float(sum(agent_or_base.cached_query_times_ms.values()))
+                replan_ms = float(sum(agent_or_base.replanning_times_ms.values()))
+                total_plan_ms = float(sum(agent_or_base.planning_times_ms.values()))
+                mem_kb = float(getattr(agent_or_base, "graph_memory_bytes", 0)) / 1024.0
+                cache_hit_pct = 100.0 if getattr(agent_or_base, "static_cache_hit", False) else 0.0
                 planned_len = float(sum(agent_or_base.planned_path_lengths.values()))
                 abs_exp = int(sum(agent_or_base.abstract_expansions.values()))
                 fine_exp = int(sum(agent_or_base.fine_expansions.values()))
                 replan_cnt = int(sum(agent_or_base.replanning_counts.values()))
                 fb_rate = 100.0 if any(agent_or_base.planning_fallbacks.values()) else 0.0
             elif method == "rrt_star":
-                plan_ms = float(sum(agent_or_base.planning_times.values()))
-                planned_len = float(
-                    sum(
-                        sum(np.linalg.norm(b - a) for a, b in zip(p, p[1:]))
-                        for p in agent_or_base.cached_paths.values()
-                        if p and len(p) >= 2
-                    )
-                )
-                abs_exp = 0
+                total_plan_ms = float(sum(agent_or_base.planning_times.values()))
+                query_ms = total_plan_ms
+                planned_len = float(sum(
+                    sum(np.linalg.norm(b - a) for a, b in zip(p, p[1:]))
+                    for p in agent_or_base.cached_paths.values() if p and len(p) >= 2
+                ))
                 fine_exp = int(sum(agent_or_base.node_expansions.values()))
                 replan_cnt = int(sum(agent_or_base.replanning_counts.values()))
-                fb_rate = 0.0
-            elif method == "sapf":
-                plan_ms = 0.0
-                planned_len = 0.0
-                abs_exp = 0
-                fine_exp = 0
-                replan_cnt = 0
-                fb_rate = 0.0
-            else:
-                plan_ms = 0.0
-                planned_len = 0.0
-                abs_exp = 0
-                fine_exp = 0
-                replan_cnt = 0
-                fb_rate = 0.0
 
             exec_len = float(sum(env.total_path_length.values()))
             straight_len = float(sum(np.linalg.norm(env.stations[j] - env.start_positions[j]) for j in range(env.num_uavs)))
             path_ratio = (exec_len / planned_len) if planned_len > 1e-4 else float("nan")
             detour_ratio = exec_len / max(1e-4, straight_len)
+
+            fleet_arrived = bool(last_info.get("fleet_arrived", False))
+            clean_succ = bool(last_info.get("collision_free_fleet_success", False))
+            phys_clean_succ = bool(last_info.get("physical_collision_free_fleet_success", False))
+            spl = (straight_len / max(exec_len, straight_len)) if clean_succ else 0.0
 
             arr_steps = [s for s in env.first_arrival_steps.values() if s is not None]
             mean_arr_t = float(np.mean(arr_steps)) * cfg.physics.delta_t if arr_steps else float("nan")
@@ -378,30 +401,61 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
             fleet_energy_j = float(sum(env.cumulative_prop_energy.values()))
             energy_goal_j = float(sum(env.energy_to_goal.values()))
 
+            actual_cols = ep_obs_cols + ep_peer_cols
+            phys_cols = ep_phys_obs_cols + ep_phys_peer_cols
+            con_viols = ep_vel_viols + ep_acc_viols
+
             ep_rows.append({
                 "method": method,
                 "label": label,
                 "preset": args.preset,
                 "scenario_mode": args.scenario_mode,
                 "episode_seed": ep_seed,
-                "fleet_success_pct": 100.0 if last_info.get("fleet_mission_success", False) else 0.0,
+                "fleet_success_pct": 100.0 if clean_succ else 0.0,
+                "collision_free_fleet_success_pct": 100.0 if clean_succ else 0.0,
+                "fleet_arrived_pct": 100.0 if fleet_arrived else 0.0,
+                "physical_collision_free_success_pct": 100.0 if phys_clean_succ else 0.0,
                 "individual_arrival_pct": round(float(last_info.get("final_arrival_rate", 0.0)), 2),
+                "spl": round(spl, 4),
                 "mean_arrival_time_s": round(mean_arr_t, 3) if not math.isnan(mean_arr_t) else "",
+                "collision_rate_pct": 100.0 if actual_cols > 0 else 0.0,
+                "physical_collision_rate_pct": 100.0 if phys_cols > 0 else 0.0,
+                "safety_margin_violation_rate_pct": 100.0 if ep_margin_viols > 0 else 0.0,
+                "constraint_violation_rate_pct": 100.0 if con_viols > 0 else 0.0,
                 "actual_obstacle_collisions": ep_obs_cols,
                 "actual_peer_collisions": ep_peer_cols,
-                "actual_collisions": ep_obs_cols + ep_peer_cols,
+                "actual_collisions": actual_cols,
+                "physical_obstacle_collisions": ep_phys_obs_cols,
+                "physical_peer_collisions": ep_phys_peer_cols,
+                "physical_collisions": phys_cols,
+                "safety_margin_violations": ep_margin_viols,
                 "proposed_collisions": int(env.episode_proposed_collisions),
+                "prevented_collisions": ep_prev_cols,
+                "velocity_limit_violations": ep_vel_viols,
+                "acceleration_limit_violations": ep_acc_viols,
+                "emergency_braking_events": ep_emerg_brake,
+                "max_executed_speed_mps": round(ep_max_speed, 3),
+                "max_executed_accel_mps2": round(ep_max_accel, 3),
                 "safety_interventions": int(env.episode_interventions),
                 "min_obstacle_clearance_m": round(ep_min_obs_c, 3),
                 "min_inter_uav_separation_m": round(ep_min_peer_d, 3),
                 "planned_path_length_m": round(planned_len, 2),
                 "executed_path_length_m": round(exec_len, 2),
+                "succ_only_executed_path_length_m": round(exec_len, 2) if clean_succ else "",
                 "path_length_ratio": round(path_ratio, 4) if not math.isnan(path_ratio) else "",
                 "detour_ratio": round(detour_ratio, 4),
+                "succ_only_detour_ratio": round(detour_ratio, 4) if clean_succ else "",
                 "fleet_propulsion_energy_j": round(fleet_energy_j, 2),
+                "succ_only_fleet_propulsion_energy_j": round(fleet_energy_j, 2) if clean_succ else "",
                 "energy_to_goal_j": round(energy_goal_j, 2),
                 "trajectory_smoothness": round(mean_smooth, 4),
-                "global_planning_time_ms": round(plan_ms if plan_ms > 0 else reset_ms * 0.0, 3),
+                "cold_start_prep_ms": round(cold_ms, 3),
+                "cached_query_time_ms": round(query_ms, 3),
+                "replanning_latency_ms": round(replan_ms, 3),
+                "global_planning_time_ms": round(total_plan_ms, 3),
+                "total_planning_with_prep_ms": round(cold_ms + total_plan_ms, 3),
+                "graph_memory_kb": round(mem_kb, 2),
+                "static_cache_hit_pct": round(cache_hit_pct, 1),
                 "local_inference_time_ms": round(float(np.mean(inf_times_ms)) if inf_times_ms else 0.0, 4),
                 "abstract_expansions": abs_exp,
                 "fine_expansions": fine_exp,
@@ -413,6 +467,7 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
     ep_csv = os.path.join(bench_dir, "benchmark_episodes.csv")
     sum_csv = os.path.join(bench_dir, "benchmark_summary.csv")
     traj_csv = os.path.join(bench_dir, "benchmark_trajectories.csv")
+    manifest_json = os.path.join(bench_dir, "benchmark_manifest.json")
 
     if ep_rows:
         with open(ep_csv, "w", newline="", encoding="utf-8") as f:
@@ -427,41 +482,37 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
             w.writerows(traj_rows)
 
     metric_keys = [
-        "fleet_success_pct",
-        "individual_arrival_pct",
-        "mean_arrival_time_s",
-        "actual_obstacle_collisions",
-        "actual_peer_collisions",
-        "actual_collisions",
-        "proposed_collisions",
-        "safety_interventions",
-        "min_obstacle_clearance_m",
-        "min_inter_uav_separation_m",
-        "planned_path_length_m",
-        "executed_path_length_m",
-        "path_length_ratio",
-        "detour_ratio",
-        "fleet_propulsion_energy_j",
-        "energy_to_goal_j",
-        "trajectory_smoothness",
-        "global_planning_time_ms",
-        "local_inference_time_ms",
-        "abstract_expansions",
-        "fine_expansions",
-        "replanning_count",
-        "fallback_pct",
+        "fleet_success_pct", "collision_free_fleet_success_pct", "fleet_arrived_pct",
+        "physical_collision_free_success_pct", "individual_arrival_pct", "spl",
+        "mean_arrival_time_s", "collision_rate_pct", "physical_collision_rate_pct",
+        "safety_margin_violation_rate_pct", "constraint_violation_rate_pct",
+        "actual_obstacle_collisions", "actual_peer_collisions", "actual_collisions",
+        "physical_collisions", "safety_margin_violations", "proposed_collisions", "prevented_collisions",
+        "velocity_limit_violations", "acceleration_limit_violations", "emergency_braking_events",
+        "max_executed_speed_mps", "max_executed_accel_mps2", "safety_interventions",
+        "min_obstacle_clearance_m", "min_inter_uav_separation_m",
+        "planned_path_length_m", "executed_path_length_m", "succ_only_executed_path_length_m",
+        "path_length_ratio", "detour_ratio", "succ_only_detour_ratio",
+        "fleet_propulsion_energy_j", "succ_only_fleet_propulsion_energy_j", "energy_to_goal_j",
+        "trajectory_smoothness", "cold_start_prep_ms", "cached_query_time_ms",
+        "replanning_latency_ms", "global_planning_time_ms", "total_planning_with_prep_ms",
+        "graph_memory_kb", "static_cache_hit_pct", "local_inference_time_ms",
+        "abstract_expansions", "fine_expansions", "replanning_count", "fallback_pct",
     ]
     summary_rows: List[Dict[str, Any]] = []
     for method in args.methods:
         sub = [r for r in ep_rows if r["method"] == method]
         if not sub:
             continue
+        n_succ = sum(1 for r in sub if float(r["fleet_success_pct"]) >= 99.9)
         row: Dict[str, Any] = {
             "method": method,
             "label": sub[0]["label"],
             "preset": args.preset,
             "scenario_mode": args.scenario_mode,
             "n_episodes": len(sub),
+            "n_successful_episodes": n_succ,
+            "n_failed_episodes": len(sub) - n_succ,
         }
         for mk in metric_keys:
             vals = [float(r[mk]) for r in sub if r[mk] != ""]
@@ -477,20 +528,38 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[str, str, str]:
             w.writeheader()
             w.writerows(summary_rows)
 
-        print("\n" + "=" * 88)
+        print("\n" + "=" * 102)
         print(f" BENCHMARK SUMMARY ({args.preset} / {args.scenario_mode}, n={args.num_episodes} seeds)")
-        print("=" * 88)
-        print(f" {'Method':<30s} | {'Fleet%':>7s} | {'Arr%':>6s} | {'Cols':>5s} | {'MinC(m)':>7s} | {'Len(m)':>7s} | {'E(kJ)':>7s} | {'Plan(ms)':>8s}")
-        print("-" * 88)
+        print("=" * 102)
+        print(
+            f" {'Method':<28s} | {'Clean%':>6s} | {'Arr%':>6s} | {'SPL':>5s} | {'Cols':>5s} | "
+            f"{'ConV':>5s} | {'MinC(m)':>7s} | {'Query(ms)':>9s} | {'Cold(ms)':>8s}"
+        )
+        print("-" * 102)
         for r in summary_rows:
-            ekj = float(r["fleet_propulsion_energy_j_mean"]) / 1000.0
+            conv = float(r["velocity_limit_violations_mean"] or 0.0) + float(r["acceleration_limit_violations_mean"] or 0.0)
             print(
-                f" {r['label']:<30.30s} | {r['fleet_success_pct_mean']:7.1f} | "
-                f"{r['individual_arrival_pct_mean']:6.1f} | {r['actual_collisions_mean']:5.2f} | "
-                f"{r['min_obstacle_clearance_m_mean']:7.2f} | {r['executed_path_length_m_mean']:7.1f} | "
-                f"{ekj:7.2f} | {r['global_planning_time_ms_mean']:8.2f}"
+                f" {r['label']:<28.28s} | {r['collision_free_fleet_success_pct_mean']:6.1f} | "
+                f"{r['fleet_arrived_pct_mean']:6.1f} | {r['spl_mean']:5.3f} | {r['actual_collisions_mean']:5.2f} | "
+                f"{conv:5.2f} | {r['min_obstacle_clearance_m_mean']:7.2f} | "
+                f"{r['cached_query_time_ms_mean']:9.2f} | {r['cold_start_prep_ms_mean']:8.2f}"
             )
-        print("=" * 88)
+        print("=" * 102)
+
+    manifest = {
+        "schema_version": "nav_only_v1",
+        **_git_provenance(),
+        "args": vars(args),
+        "config": asdict(last_cfg) if last_cfg is not None else None,
+        "test_seeds": test_seeds,
+        "checkpoint_hashes": {k: _file_sha256(v) for k, v in ckpt_map.items() if v},
+        "elapsed_s": round(time.perf_counter() - t_bench0, 3),
+        "episode_csv": ep_csv,
+        "summary_csv": sum_csv,
+        "trajectory_csv": traj_csv,
+    }
+    with open(manifest_json, "w", encoding="utf-8") as mf:
+        json.dump(manifest, mf, indent=2)
 
     return ep_csv, sum_csv, traj_csv
 
@@ -510,6 +579,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--sensing_radius", type=float, default=25.0)
     p.add_argument("--residual_weight", type=float, default=1.0)
     p.add_argument("--residual_max_ratio", type=float, default=0.35)
+    p.add_argument("--residual_mode", choices=["trained", "zero", "random", "untrained"], default="trained")
     p.add_argument("--hidden_dim", type=int, default=128)
     p.add_argument("--critic_hidden_dim", type=int, default=128)
     p.add_argument("--save_traj_episodes", type=int, default=2)

@@ -88,7 +88,12 @@ def plot_training_convergence(
 
         ax_succ.plot(eps, _rolling_mean(df["fleet_success"] * 100.0, rolling_window), color=c, linewidth=2.2, label=f"{label} Train MA")
         if "val_fleet_success" in df.columns:
-            ax_succ.plot(eps, df["val_fleet_success"] * 100.0, color=c, linestyle=":", linewidth=1.6, label=f"{label} Held-Out Val")
+            if "last_val_episode" in df.columns:
+                val_rows = df[df["last_val_episode"] > 0].drop_duplicates(subset=["last_val_episode"])
+                if not val_rows.empty:
+                    ax_succ.plot(val_rows["last_val_episode"], val_rows["val_fleet_success"] * 100.0, color=c, linestyle=":", marker="o", markersize=3, linewidth=1.6, label=f"{label} Held-Out Val")
+            else:
+                ax_succ.plot(eps, df["val_fleet_success"] * 100.0, color=c, linestyle=":", linewidth=1.6, label=f"{label} Held-Out Val")
 
         ax_col.plot(eps, _rolling_mean(df["actual_collisions"], rolling_window), color=c, linewidth=2.2, label=f"{label} Actual Colls")
         if "interventions" in df.columns:

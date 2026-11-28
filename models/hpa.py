@@ -16,8 +16,11 @@ Implements canonical region-based hierarchical 3D path planning:
 """
 
 from collections import OrderedDict
+import hashlib
 import heapq
 import math
+import os
+import pickle
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
@@ -29,6 +32,16 @@ from env.geometry import (
     segment_intersects_any_obstacle_3d,
 )
 from models.astar import AStar3DPlanner
+
+
+def _compute_static_graph_bytes(graph: "_StaticHPAGraph") -> int:
+    total = int(graph.valid_grid.nbytes)
+    total += len(graph.portal_coords) * 80
+    for nbs in graph.adj.values():
+        total += len(nbs) * 32
+    for seg in graph.intra_paths.values():
+        total += len(seg) * 40
+    return total
 
 
 class _StaticHPAGraph:
@@ -93,6 +106,7 @@ class _StaticHPAGraph:
         self.inter_portal_pairs: List[Tuple[int, int]] = []
 
         self._build_portals_and_graph()
+        self.memory_bytes: int = _compute_static_graph_bytes(self)
 
     @staticmethod
     def _axis_ticks(lo: float, hi: float, res: float) -> List[float]:
@@ -463,7 +477,9 @@ class HierarchicalAStar(AStar3DPlanner):
     """
 
     _STATIC_GRAPH_CACHE: "OrderedDict[Tuple[Any, ...], _StaticHPAGraph]" = OrderedDict()
-    _MAX_CACHE_ENTRIES: int = 16
+    _MAX_CACHE_ENTRIES: int = 128
+    _CACHE_STATS: Dict[str, int] = {"ram_hits": 0, "disk_hits": 0, "misses": 0}
+    _DISK_CACHE_DIR: str = os.environ.get("HPA_DISK_CACHE_DIR", os.path.join(".cache", "nav_only_planners"))
 
     def __init__(
         self,
@@ -475,6 +491,7 @@ class HierarchicalAStar(AStar3DPlanner):
         obstacle_margin: float = 2.0,
         max_abstract_expansions: int = 20000,
         max_fine_expansions: int = 50000,
+        enable_disk_cache: bool = True,
     ):
         super().__init__(
             obstacles=list(obstacles),
@@ -486,9 +503,14 @@ class HierarchicalAStar(AStar3DPlanner):
         self.region_size = float(region_size)
         self.max_abstract_expansions = int(max_abstract_expansions)
         self.max_fine_expansions = int(max_fine_expansions)
+        self.enable_disk_cache = bool(enable_disk_cache)
 
         self.norm_obstacles = normalize_obstacles(self.obstacles)
-        self.graph = self._get_or_build_static_graph()
+        t_prep0 = time.perf_counter()
+        self.graph, self.cache_source = self._get_or_build_static_graph()
+        self.cold_start_prep_ms: float = (time.perf_counter() - t_prep0) * 1000.0
+        self.static_graph_hit: bool = (self.cache_source != "miss")
+        self.graph_memory_bytes: int = int(getattr(self.graph, "memory_bytes", _compute_static_graph_bytes(self.graph)))
 
         # Per-query inspection metadata
         self.region_route: List[Tuple[int, int, int]] = []
@@ -499,10 +521,12 @@ class HierarchicalAStar(AStar3DPlanner):
         self.used_fallback: bool = False
         self.abstract_expansions: int = 0
         self.fine_expansions: int = 0
+        self.last_query_time_ms: float = 0.0
         self.last_explored: List[Tuple[float, float, float]] = []
 
     def _cache_key(self) -> Tuple[Any, ...]:
         return (
+            "hpa_v1",
             self.bounds,
             round(self.grid_res, 6),
             round(self.region_size, 6),
@@ -510,13 +534,34 @@ class HierarchicalAStar(AStar3DPlanner):
             self.norm_obstacles,
         )
 
-    def _get_or_build_static_graph(self) -> _StaticHPAGraph:
+    def _disk_cache_path(self, key: Tuple[Any, ...]) -> str:
+        digest = hashlib.sha256(repr(key).encode("utf-8")).hexdigest()[:24]
+        return os.path.join(self._DISK_CACHE_DIR, f"hpa_{digest}.pkl")
+
+    def _get_or_build_static_graph(self) -> Tuple[_StaticHPAGraph, str]:
         key = self._cache_key()
         cached = self._STATIC_GRAPH_CACHE.get(key)
         if cached is not None:
             self._STATIC_GRAPH_CACHE.move_to_end(key)
-            return cached
+            self._CACHE_STATS["ram_hits"] += 1
+            return cached, "ram"
 
+        if self.enable_disk_cache:
+            dpath = self._disk_cache_path(key)
+            if os.path.exists(dpath):
+                try:
+                    with open(dpath, "rb") as f:
+                        graph = pickle.load(f)
+                    if isinstance(graph, _StaticHPAGraph):
+                        self._STATIC_GRAPH_CACHE[key] = graph
+                        if len(self._STATIC_GRAPH_CACHE) > self._MAX_CACHE_ENTRIES:
+                            self._STATIC_GRAPH_CACHE.popitem(last=False)
+                        self._CACHE_STATS["disk_hits"] += 1
+                        return graph, "disk"
+                except Exception:
+                    pass
+
+        self._CACHE_STATS["misses"] += 1
         graph = _StaticHPAGraph(
             bounds=self.bounds,
             obstacles=self.norm_obstacles,
@@ -527,12 +572,29 @@ class HierarchicalAStar(AStar3DPlanner):
         self._STATIC_GRAPH_CACHE[key] = graph
         if len(self._STATIC_GRAPH_CACHE) > self._MAX_CACHE_ENTRIES:
             self._STATIC_GRAPH_CACHE.popitem(last=False)
-        return graph
+
+        if self.enable_disk_cache:
+            try:
+                os.makedirs(self._DISK_CACHE_DIR, exist_ok=True)
+                dpath = self._disk_cache_path(key)
+                with open(dpath, "wb") as f:
+                    pickle.dump(graph, f, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception:
+                pass
+        return graph, "miss"
 
     @classmethod
-    def clear_cache(cls):
+    def clear_cache(cls, clear_disk: bool = False):
         """Clears cached static HPA* region/portal graphs."""
         cls._STATIC_GRAPH_CACHE.clear()
+        cls._CACHE_STATS = {"ram_hits": 0, "disk_hits": 0, "misses": 0}
+        if clear_disk and os.path.isdir(cls._DISK_CACHE_DIR):
+            for fname in os.listdir(cls._DISK_CACHE_DIR):
+                if fname.startswith("hpa_") and fname.endswith(".pkl"):
+                    try:
+                        os.remove(os.path.join(cls._DISK_CACHE_DIR, fname))
+                    except OSError:
+                        pass
 
     def _local_fine_astar(
         self,
@@ -633,6 +695,12 @@ class HierarchicalAStar(AStar3DPlanner):
             i = furthest
         return smoothed
 
+    def _record_query_time(self, t0: float) -> float:
+        dt = (time.perf_counter() - t0) * 1000.0
+        self.last_query_time_ms = dt
+        self.last_planning_time_ms = dt
+        return dt
+
     def plan_path_with_details(
         self,
         start: np.ndarray,
@@ -654,9 +722,7 @@ class HierarchicalAStar(AStar3DPlanner):
         self.last_explored = []
 
         if not self.is_point_valid(start) or not self.is_point_valid(goal):
-            dt = (time.perf_counter() - t0) * 1000.0
-            self.last_planning_time_ms = dt
-            return None, dt, []
+            return None, self._record_query_time(t0), []
 
         src_reg = self.graph.region_of_point(start)
         dst_reg = self.graph.region_of_point(goal)
@@ -665,9 +731,7 @@ class HierarchicalAStar(AStar3DPlanner):
         if self.is_segment_valid(start, goal):
             self.region_route = [src_reg] if src_reg == dst_reg else [src_reg, dst_reg]
             self.abstract_path = [start.copy(), goal.copy()]
-            dt = (time.perf_counter() - t0) * 1000.0
-            self.last_planning_time_ms = dt
-            return [start, goal], dt, []
+            return [start, goal], self._record_query_time(t0), []
 
         explored_nodes: List[Tuple[float, float, float]] = []
 
@@ -683,9 +747,7 @@ class HierarchicalAStar(AStar3DPlanner):
                 self.abstract_path = [start.copy(), goal.copy()]
                 self.last_expansions = self.fine_expansions
                 self.last_explored = explored_nodes
-                dt = (time.perf_counter() - t0) * 1000.0
-                self.last_planning_time_ms = dt
-                return local_path, dt, explored_nodes
+                return local_path, self._record_query_time(t0), explored_nodes
 
         # 1. Connect start and goal dynamically into the abstract portal graph
         start_conns, exp_s, pts_s = self._connect_endpoint_to_region_portals(start, src_reg, is_start=True)
@@ -803,9 +865,7 @@ class HierarchicalAStar(AStar3DPlanner):
                     if len(smoothed) >= 2 and all(self.is_segment_valid(a, b) for a, b in zip(smoothed, smoothed[1:])):
                         self.last_expansions = self.abstract_expansions + self.fine_expansions
                         self.last_explored = explored_nodes
-                        dt = (time.perf_counter() - t0) * 1000.0
-                        self.last_planning_time_ms = dt
-                        return smoothed, dt, explored_nodes
+                        return smoothed, self._record_query_time(t0), explored_nodes
 
         # 4. Explicit fallback to flat 3D A* (only if abstract portal route unavailable)
         self.used_fallback = True
@@ -825,9 +885,7 @@ class HierarchicalAStar(AStar3DPlanner):
             self.region_route = dedup_fb
             self.abstract_path = list(fb_path)
 
-        dt = (time.perf_counter() - t0) * 1000.0
-        self.last_planning_time_ms = dt
-        return fb_path, dt, explored_nodes
+        return fb_path, self._record_query_time(t0), explored_nodes
 
     def plan_path_with_time(self, start: np.ndarray, goal: np.ndarray) -> Tuple[Optional[List[np.ndarray]], float]:
         path, dt, _ = self.plan_path_with_details(start, goal)

@@ -5,13 +5,15 @@ Standardized Physics & Architecture:
 - Multi-UAV: 4 synchronized UAVs (plus explicit Stage-1 1-UAV diagnostic mode)
 - Speed & Acceleration limits: v_max = 5.0 m/s, a_max = 2.0 m/s^2, delta_t = 0.5 s
 - Normalized continuous 3D actions in [-1, 1]^3 mapped via physical kinematics
-- True absorbing arrival state at reach_tolerance = 2.0 m (stop_on_arrival=True)
+- Physically feasible arrival deceleration & consistent absorbing stationary state
+  (no instantaneous unphysical zeroing violating a_max = 2.0 m/s^2)
 - Validated, reproducible start/goal initialization across ALL scenario & curriculum modes
-  (fixes the ring-in-building curriculum spawn bug completely)
-- Continuous 3D SafetyFilter + independent post-filter final collision verification
-- Supports both `reward_profile='minimal'` and `reward_profile='shaped'`
+- Continuous 3D SafetyFilter + independent post-filter collision, clearance, and
+  executed speed/acceleration verification
+- Single-pass precompiled obstacle/geometry scans reused across step, obs, and critic state
 """
 
+import math
 from typing import Any, Dict, List, Optional, Tuple
 import gymnasium as gym
 from gymnasium import spaces
@@ -20,9 +22,10 @@ import numpy as np
 from config import ENV_PRESETS, MasterConfig
 from env.aerodynamics import AerodynamicsModel
 from env.geometry import (
-    compute_min_obstacle_clearance_3d,
+    ObstacleTable,
+    compile_obstacle_table,
     is_point_valid_3d,
-    normalize_obstacles,
+    nearest_and_sensed_obstacles_3d,
 )
 from env.observation_builder import (
     NavigationObservationSpec,
@@ -38,10 +41,18 @@ class MultiUAVEnv(gym.Env):
 
     metadata = {"render_modes": ["human"]}
 
-    def __init__(self, cfg: Optional[MasterConfig] = None, has_path_context: bool = False):
+    def __init__(
+        self,
+        cfg: Optional[MasterConfig] = None,
+        has_path_context: bool = False,
+        lightweight_telemetry: bool = False,
+        build_state: bool = True,
+    ):
         super().__init__()
         self.cfg = cfg or MasterConfig()
         self.num_uavs = int(self.cfg.physics.num_uavs)
+        self.lightweight_telemetry = bool(lightweight_telemetry)
+        self.build_state = bool(build_state)
         allow_single = bool(getattr(self.cfg.perception, "allow_single_uav_diagnostic", False))
         if self.num_uavs != 4 and not (allow_single and self.num_uavs == 1):
             raise ValueError(
@@ -60,6 +71,7 @@ class MultiUAVEnv(gym.Env):
             float(self.cfg.airspace.z_max),
         )
         self.active_obstacles: List[Any] = list(self.cfg.airspace.obstacles)
+        self._obs_table: ObstacleTable = compile_obstacle_table(self.active_obstacles)
 
         # Rotary-wing propulsion aerodynamics
         self.aero = AerodynamicsModel(
@@ -75,7 +87,7 @@ class MultiUAVEnv(gym.Env):
         )
 
         self.safety = SafetyFilter(
-            obstacles=self.active_obstacles,
+            obstacles=self._obs_table,
             d_safe=self.cfg.physics.d_safe,
             obstacle_margin=self.cfg.physics.obstacle_margin,
             bounds=self.bounds,
@@ -116,22 +128,28 @@ class MultiUAVEnv(gym.Env):
             ], dtype=np.float32)
 
         self._coarse_map_vec = compute_coarse_obstacle_grid(
-            self.active_obstacles, self.bounds, self.obs_spec.coarse_map_shape, self.cfg.physics.obstacle_margin
+            self._obs_table, self.bounds, self.obs_spec.coarse_map_shape, self.cfg.physics.obstacle_margin
         )
+        self._last_obs_scans: Dict[int, Tuple[float, float, float, float, Any]] = {}
         self.reset(seed=42)
 
     def verify_station_feasibility(self) -> bool:
         margin = self.cfg.physics.obstacle_margin
         for pos in self.stations.values():
-            if not is_point_valid_3d(pos, self.active_obstacles, bounds=self.bounds, margin=margin):
+            if not is_point_valid_3d(pos, self._obs_table, bounds=self.bounds, margin=margin):
                 return False
         return True
 
     def _is_valid_spawn(self, p: np.ndarray, existing: List[np.ndarray], obs_margin: float, min_sep: float) -> bool:
-        if not is_point_valid_3d(p, self.active_obstacles, bounds=self.bounds, margin=obs_margin):
+        if not is_point_valid_3d(p, self._obs_table, bounds=self.bounds, margin=obs_margin):
             return False
+        px, py, pz = float(p[0]), float(p[1]), float(p[2])
+        min_sep_sq = min_sep * min_sep
         for other in existing:
-            if float(np.linalg.norm(p - other)) < min_sep:
+            dx = px - float(other[0])
+            dy = py - float(other[1])
+            dz = pz - float(other[2])
+            if (dx * dx + dy * dy + dz * dz) < min_sep_sq:
                 return False
         return True
 
@@ -155,11 +173,13 @@ class MultiUAVEnv(gym.Env):
 
         for radius in (6.0, 12.0, 20.0, 30.0, 42.0):
             for angle in np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False):
+                ca = math.cos(float(angle))
+                sa = math.sin(float(angle))
                 for dz in (0.0, 12.0, -12.0, 24.0):
                     probe = np.array([
-                        np.clip(cand[0] + radius * np.cos(angle), x0 + 8.0, x1 - 8.0),
-                        np.clip(cand[1] + radius * np.sin(angle), y0 + 8.0, y1 - 8.0),
-                        np.clip(cand[2] + dz, z0 + 8.0, z1 - 8.0),
+                        min(max(cand[0] + radius * ca, x0 + 8.0), x1 - 8.0),
+                        min(max(cand[1] + radius * sa, y0 + 8.0), y1 - 8.0),
+                        min(max(cand[2] + dz, z0 + 8.0), z1 - 8.0),
                     ], dtype=np.float32)
                     if self._is_valid_spawn(probe, existing, obs_margin, min_sep):
                         return probe
@@ -218,7 +238,7 @@ class MultiUAVEnv(gym.Env):
             return self._generate_unseen_obstacles(self.bounds, self.rng, num_obstacles=10)
         return list(self.cfg.airspace.obstacles)
 
-    def reset(
+    def _reset_world(
         self,
         seed: Optional[int] = None,
         scenario_mode: str = "default",
@@ -226,20 +246,23 @@ class MultiUAVEnv(gym.Env):
         start_positions: Optional[Dict[int, np.ndarray]] = None,
         goal_positions: Optional[Dict[int, np.ndarray]] = None,
         obstacles: Optional[List[Any]] = None,
-    ) -> Tuple[Dict[int, np.ndarray], np.ndarray]:
+    ) -> None:
         self.rng = np.random.RandomState(seed if seed is not None else 42)
         self.current_step = 0
+        self.last_scenario_mode = str(scenario_mode)
+        self.last_seed = int(seed if seed is not None else 42)
 
         new_obs = self._select_obstacles_for_mode(scenario_mode, obstacles)
         self.active_obstacles = new_obs
+        self._obs_table = compile_obstacle_table(self.active_obstacles)
         self.safety = SafetyFilter(
-            obstacles=self.active_obstacles,
+            obstacles=self._obs_table,
             d_safe=self.cfg.physics.d_safe,
             obstacle_margin=self.cfg.physics.obstacle_margin,
             bounds=self.bounds,
         )
         self._coarse_map_vec = compute_coarse_obstacle_grid(
-            self.active_obstacles, self.bounds, self.obs_spec.coarse_map_shape, self.cfg.physics.obstacle_margin
+            self._obs_table, self.bounds, self.obs_spec.coarse_map_shape, self.cfg.physics.obstacle_margin
         )
 
         cx, cy, cz = self.cfg.airspace.mission_center
@@ -250,8 +273,8 @@ class MultiUAVEnv(gym.Env):
         spawn_margin = (self.cfg.physics.d_safe / 2.0) + self.cfg.physics.obstacle_margin
         min_sep = max(self.cfg.physics.d_safe + 1.5, 6.5)
 
-        self.positions: Dict[int, np.ndarray] = {}
-        self.velocities: Dict[int, np.ndarray] = {}
+        self.positions = {}
+        self.velocities = {}
         raw_starts: Dict[int, np.ndarray] = {}
         raw_goals: Dict[int, np.ndarray] = {}
 
@@ -330,7 +353,6 @@ class MultiUAVEnv(gym.Env):
                 3: np.array([x0 + 30.0, cy - 10.0, z_alt], dtype=np.float32),
             }
         else:
-            # Nominal symmetric start ring OUTSIDE building ring (no radius shrinking across obstacles)
             rot = float(self.rng.uniform(0.0, 2.0 * np.pi)) if scenario_mode == "randomized" else 0.0
             for j in range(self.num_uavs):
                 angle = j * (2.0 * np.pi / max(1, self.num_uavs)) + rot
@@ -379,10 +401,10 @@ class MultiUAVEnv(gym.Env):
 
         # Post-spawn invariant assertion
         for j in range(self.num_uavs):
-            assert is_point_valid_3d(self.positions[j], self.active_obstacles, bounds=self.bounds, margin=spawn_margin), (
+            assert is_point_valid_3d(self.positions[j], self._obs_table, bounds=self.bounds, margin=spawn_margin), (
                 f"Invalid UAV {j} spawn {self.positions[j]} inside obstacle/margin."
             )
-            assert is_point_valid_3d(self.stations[j], self.active_obstacles, bounds=self.bounds, margin=spawn_margin), (
+            assert is_point_valid_3d(self.stations[j], self._obs_table, bounds=self.bounds, margin=spawn_margin), (
                 f"Invalid UAV {j} goal {self.stations[j]} inside obstacle/margin."
             )
 
@@ -390,12 +412,12 @@ class MultiUAVEnv(gym.Env):
         self._prev_d_stations = {j: float(np.linalg.norm(self.positions[j] - self.stations[j])) for j in range(self.num_uavs)}
         self._prev_velocities = {j: np.zeros(3, dtype=np.float32) for j in range(self.num_uavs)}
 
-        self.first_arrival_steps: Dict[int, Optional[int]] = {j: None for j in range(self.num_uavs)}
+        self.first_arrival_steps = {j: None for j in range(self.num_uavs)}
         self.arrival_steps = self.first_arrival_steps
-        self.arrival_times: Dict[int, Optional[float]] = {j: None for j in range(self.num_uavs)}
-        self.arrived_flags: Dict[int, bool] = {j: False for j in range(self.num_uavs)}
-        self.station_held: Dict[int, bool] = {j: False for j in range(self.num_uavs)}
-        self.collided_uavs: Dict[int, bool] = {j: False for j in range(self.num_uavs)}
+        self.arrival_times = {j: None for j in range(self.num_uavs)}
+        self.arrived_flags = {j: False for j in range(self.num_uavs)}
+        self.station_held = {j: False for j in range(self.num_uavs)}
+        self.collided_uavs = {j: False for j in range(self.num_uavs)}
 
         self.energy_to_goal = {j: 0.0 for j in range(self.num_uavs)}
         self.path_length_to_goal = {j: 0.0 for j in range(self.num_uavs)}
@@ -403,12 +425,45 @@ class MultiUAVEnv(gym.Env):
         self.total_path_length = {j: 0.0 for j in range(self.num_uavs)}
         self.cumulative_prop_energy = {j: 0.0 for j in range(self.num_uavs)}
         self.cumulative_jerk_sum = {j: 0.0 for j in range(self.num_uavs)}
+
         self.episode_proposed_collisions = 0
+        self.episode_prevented_collisions = 0
         self.episode_interventions = 0
         self.episode_actual_collisions = 0
+        self.episode_physical_collisions = 0
+        self.episode_safety_margin_violations = 0
+        self.episode_velocity_violations = 0
+        self.episode_acceleration_violations = 0
+        self.episode_emergency_braking = 0
         self._fleet_bonus_awarded = False
+        self._refresh_obs_scans()
 
-        return self._get_observations(), self._get_global_state()
+    def _refresh_obs_scans(self) -> None:
+        sens_r = float(self.cfg.perception.sensing_radius)
+        self._last_obs_scans = {
+            j: nearest_and_sensed_obstacles_3d(self.positions[j], self._obs_table, sensing_radius=sens_r, margin=0.0)
+            for j in range(self.num_uavs)
+        }
+
+    def reset(
+        self,
+        seed: Optional[int] = None,
+        scenario_mode: str = "default",
+        curriculum_ratio: float = 1.0,
+        start_positions: Optional[Dict[int, np.ndarray]] = None,
+        goal_positions: Optional[Dict[int, np.ndarray]] = None,
+        obstacles: Optional[List[Any]] = None,
+    ) -> Tuple[Dict[int, np.ndarray], np.ndarray]:
+        self._reset_world(
+            seed=seed,
+            scenario_mode=scenario_mode,
+            curriculum_ratio=curriculum_ratio,
+            start_positions=start_positions,
+            goal_positions=goal_positions,
+            obstacles=obstacles,
+        )
+        state = self._get_global_state() if self.build_state else np.zeros(self.state_dim, dtype=np.float32)
+        return self._get_observations(), state
 
     @staticmethod
     def _extract_move_action(act: Any) -> np.ndarray:
@@ -416,84 +471,136 @@ class MultiUAVEnv(gym.Env):
             return np.asarray(act["move"], dtype=np.float32)
         return np.asarray(act, dtype=np.float32)
 
-    def step(self, actions: Dict[int, Any]) -> Tuple[Dict[int, np.ndarray], np.ndarray, float, bool, Dict[str, Any]]:
-        """Executes one synchronized multi-UAV navigation step with velocity + acceleration limits."""
+    def _step_physics(self, actions: Dict[int, Any]) -> Tuple[float, bool, Dict[str, Any]]:
+        """Executes single physical + safety + reward transition without building obs/state."""
         self.current_step += 1
         p_cfg = self.cfg.physics
         r_cfg = self.cfg.rewards
-        prev_velocities = {j: np.copy(self.velocities[j]) for j in range(self.num_uavs)}
-        was_arrived = {j: bool(self.arrived_flags[j]) for j in range(self.num_uavs)}
-        max_dv = float(p_cfg.a_max * p_cfg.delta_t)
+        dt = float(p_cfg.delta_t)
+        v_max = float(p_cfg.v_max)
+        a_max = float(p_cfg.a_max)
+        max_dv = float(a_max * dt)
 
-        # 1. Normalized action [-1, 1]^3 -> bounded velocity + acceleration integration
+        prev_velocities = {j: self.velocities[j].copy() for j in range(self.num_uavs)}
+        was_arrived = {j: bool(self.arrived_flags[j]) for j in range(self.num_uavs)}
+        is_stopped_mask: Dict[int, bool] = {}
+
+        # 1. Normalized action [-1, 1]^3 -> bounded velocity + physical deceleration on arrival
         proposed_pos: Dict[int, np.ndarray] = {}
         for j in range(self.num_uavs):
+            pv = prev_velocities[j]
+            pv_speed = float(math.sqrt(float(pv[0] * pv[0] + pv[1] * pv[1] + pv[2] * pv[2])))
+
             if p_cfg.stop_on_arrival and was_arrived[j]:
-                # True absorbing arrival state: freeze arrived UAV cleanly at destination
-                proposed_pos[j] = np.copy(self.positions[j])
+                # Physically consistent station capture: immediate freeze ONLY if already
+                # slow enough to stop within a_max; otherwise decelerate within a_max!
+                if pv_speed <= max_dv + 1e-4:
+                    proposed_pos[j] = self.positions[j].copy()
+                    is_stopped_mask[j] = True
+                else:
+                    scale = (pv_speed - max_dv) / pv_speed
+                    v_cmd = pv * scale
+                    proposed_pos[j] = (self.positions[j] + v_cmd * dt).astype(np.float32)
+                    is_stopped_mask[j] = False
                 continue
 
+            is_stopped_mask[j] = False
             raw_a = self._extract_move_action(actions[j])
-            a_clipped = np.clip(raw_a, -1.0, 1.0).astype(np.float32)
-            a_norm = float(np.linalg.norm(a_clipped))
-            if a_norm > 1.0 and a_norm > 1e-8:
-                a_clipped = a_clipped / a_norm
+            ax = min(max(float(raw_a[0]), -1.0), 1.0)
+            ay = min(max(float(raw_a[1]), -1.0), 1.0)
+            az = min(max(float(raw_a[2]), -1.0), 1.0)
+            a_norm = math.sqrt(ax * ax + ay * ay + az * az)
+            if a_norm > 1.0:
+                inv = 1.0 / a_norm
+                ax, ay, az = ax * inv, ay * inv, az * inv
 
-            v_des = a_clipped * float(p_cfg.v_max)
-            dv = v_des - prev_velocities[j]
-            dv_norm = float(np.linalg.norm(dv))
+            vx_des, vy_des, vz_des = ax * v_max, ay * v_max, az * v_max
+            dvx, dvy, dvz = vx_des - float(pv[0]), vy_des - float(pv[1]), vz_des - float(pv[2])
+            dv_norm = math.sqrt(dvx * dvx + dvy * dvy + dvz * dvz)
             if dv_norm > max_dv and dv_norm > 1e-8:
-                v_cmd = prev_velocities[j] + dv * (max_dv / dv_norm)
+                s = max_dv / dv_norm
+                vx_cmd = float(pv[0]) + dvx * s
+                vy_cmd = float(pv[1]) + dvy * s
+                vz_cmd = float(pv[2]) + dvz * s
             else:
-                v_cmd = v_des
+                vx_cmd, vy_cmd, vz_cmd = vx_des, vy_des, vz_des
 
-            v_norm = float(np.linalg.norm(v_cmd))
-            if v_norm > p_cfg.v_max and v_norm > 1e-8:
-                v_cmd = v_cmd * (p_cfg.v_max / v_norm)
+            v_norm = math.sqrt(vx_cmd * vx_cmd + vy_cmd * vy_cmd + vz_cmd * vz_cmd)
+            if v_norm > v_max and v_norm > 1e-8:
+                s = v_max / v_norm
+                vx_cmd, vy_cmd, vz_cmd = vx_cmd * s, vy_cmd * s, vz_cmd * s
 
-            proposed_pos[j] = (self.positions[j] + v_cmd * p_cfg.delta_t).astype(np.float32)
+            proposed_pos[j] = np.array([
+                float(self.positions[j][0]) + vx_cmd * dt,
+                float(self.positions[j][1]) + vy_cmd * dt,
+                float(self.positions[j][2]) + vz_cmd * dt,
+            ], dtype=np.float32)
 
-        # 2. Continuous safety filter & independent post-filter collision verification
+        # 2. Continuous safety filter & independent post-filter collision/kinematic verification
         enable_filter = bool(getattr(p_cfg, "enable_safety_filter", True))
         safe_pos, interventions = self.safety.filter_trajectories(
-            proposed_pos, self.positions, enable_filter=enable_filter
+            proposed_pos,
+            self.positions,
+            enable_filter=enable_filter,
+            prev_velocities=prev_velocities,
+            v_max=v_max,
+            a_max=a_max,
+            delta_t=dt,
         )
         safety_stats = self.safety.last_stats
         self.episode_proposed_collisions += safety_stats["proposed_collisions"]
+        self.episode_prevented_collisions += safety_stats["prevented_collisions"]
         self.episode_interventions += safety_stats["interventions"]
         self.episode_actual_collisions += safety_stats["actual_collisions"]
+        self.episode_physical_collisions += safety_stats["physical_collisions"]
+        self.episode_safety_margin_violations += safety_stats["safety_margin_violations"]
+        self.episode_velocity_violations += safety_stats["velocity_limit_violations"]
+        self.episode_acceleration_violations += safety_stats["acceleration_limit_violations"]
+        self.episode_emergency_braking += safety_stats["emergency_braking_events"]
 
-        # 3. Simultaneous state transition, absorbing arrival update, energy & smoothness
+        # 3. Simultaneous state transition & consistent arrival state update
         step_prop_energy = 0.0
         per_uav_prop_energy: Dict[int, float] = {}
         per_uav_smoothness: Dict[int, float] = {}
         newly_arrived: Dict[int, bool] = {}
+        curr_dists: Dict[int, float] = {}
 
         for j in range(self.num_uavs):
-            if p_cfg.stop_on_arrival and was_arrived[j]:
+            if is_stopped_mask[j]:
                 self.velocities[j] = np.zeros(3, dtype=np.float32)
-                actual_disp = np.zeros(3, dtype=np.float32)
                 disp_dist = 0.0
+                speed = 0.0
             else:
-                actual_disp = (safe_pos[j] - self.positions[j]).astype(np.float32)
-                disp_dist = float(np.linalg.norm(actual_disp))
+                dx = float(safe_pos[j][0]) - float(self.positions[j][0])
+                dy = float(safe_pos[j][1]) - float(self.positions[j][1])
+                dz = float(safe_pos[j][2]) - float(self.positions[j][2])
+                disp_dist = math.sqrt(dx * dx + dy * dy + dz * dz)
                 self.total_path_length[j] += disp_dist
                 self.positions[j] = safe_pos[j]
-                self.velocities[j] = actual_disp / max(1e-6, p_cfg.delta_t)
+                inv_dt = 1.0 / max(1e-6, dt)
+                vx, vy, vz = dx * inv_dt, dy * inv_dt, dz * inv_dt
+                self.velocities[j] = np.array([vx, vy, vz], dtype=np.float32)
+                speed = math.sqrt(vx * vx + vy * vy + vz * vz)
 
-            speed = float(np.linalg.norm(self.velocities[j]))
-            dv_norm = float(np.linalg.norm(self.velocities[j] - prev_velocities[j])) / max(1e-6, p_cfg.v_max)
+            dv_x = float(self.velocities[j][0]) - float(prev_velocities[j][0])
+            dv_y = float(self.velocities[j][1]) - float(prev_velocities[j][1])
+            dv_z = float(self.velocities[j][2]) - float(prev_velocities[j][2])
+            dv_norm = math.sqrt(dv_x * dv_x + dv_y * dv_y + dv_z * dv_z) / max(1e-6, v_max)
             per_uav_smoothness[j] = dv_norm
-            if not was_arrived[j]:
+            if not is_stopped_mask[j]:
                 self.cumulative_jerk_sum[j] += dv_norm
 
-            uav_e = self.aero.energy(speed, p_cfg.delta_t)
+            uav_e = self.aero.energy(speed, dt)
             per_uav_prop_energy[j] = uav_e
             step_prop_energy += uav_e
             self.cumulative_prop_energy[j] += uav_e
 
-            curr_d = float(np.linalg.norm(self.positions[j] - self.stations[j]))
-            if not was_arrived[j]:
+            gx, gy, gz = float(self.stations[j][0]), float(self.stations[j][1]), float(self.stations[j][2])
+            px, py, pz = float(self.positions[j][0]), float(self.positions[j][1]), float(self.positions[j][2])
+            curr_d = math.sqrt((px - gx) ** 2 + (py - gy) ** 2 + (pz - gz) ** 2)
+            curr_dists[j] = curr_d
+
+            if not is_stopped_mask[j]:
                 self.energy_to_goal[j] += uav_e
                 self.path_length_to_goal[j] += disp_dist
             else:
@@ -502,33 +609,38 @@ class MultiUAVEnv(gym.Env):
             if curr_d <= p_cfg.reach_tolerance:
                 if self.first_arrival_steps[j] is None:
                     self.first_arrival_steps[j] = self.current_step
-                    self.arrival_times[j] = float(self.current_step * p_cfg.delta_t)
+                    self.arrival_times[j] = float(self.current_step * dt)
                     newly_arrived[j] = True
                 else:
                     newly_arrived[j] = False
                 self.arrived_flags[j] = True
                 self.station_held[j] = True
-                if p_cfg.stop_on_arrival:
-                    self.velocities[j] = np.zeros(3, dtype=np.float32)
             else:
                 newly_arrived[j] = False
                 if self.first_arrival_steps[j] is not None:
                     self.station_held[j] = False
-                    if not p_cfg.stop_on_arrival:
-                        self.arrived_flags[j] = False
+                # Physical momentum exiting reach_tolerance while braking unsets arrived status
+                # unless stop_on_arrival already brought the UAV to full rest inside reach_tolerance.
+                if not is_stopped_mask[j]:
+                    self.arrived_flags[j] = False
+
+        # Single-pass local obstacle scan reused across reward, observations, and global state
+        self._refresh_obs_scans()
 
         if safety_stats["actual_collisions"] > 0:
-            norm_obs = normalize_obstacles(self.active_obstacles)
             for j in range(self.num_uavs):
-                if compute_min_obstacle_clearance_3d(self.positions[j], norm_obs, margin=0.0, default_if_empty=50.0) < 0.0:
+                if self._last_obs_scans[j][0] < 0.0:
                     self.collided_uavs[j] = True
+                px_j, py_j, pz_j = float(self.positions[j][0]), float(self.positions[j][1]), float(self.positions[j][2])
                 for k in range(j + 1, self.num_uavs):
-                    if float(np.linalg.norm(self.positions[j] - self.positions[k])) < p_cfg.d_safe - 1e-3:
+                    dx = px_j - float(self.positions[k][0])
+                    dy = py_j - float(self.positions[k][1])
+                    dz = pz_j - float(self.positions[k][2])
+                    if (dx * dx + dy * dy + dz * dz) < (p_cfg.d_safe - 1e-3) ** 2:
                         self.collided_uavs[j] = True
                         self.collided_uavs[k] = True
 
         # 4. Navigation-only reward ('minimal' first-principles or 'shaped')
-        norm_obs = normalize_obstacles(self.active_obstacles)
         individual_rewards: Dict[int, float] = {}
         comp_sums = {
             "progress": 0.0,
@@ -550,12 +662,11 @@ class MultiUAVEnv(gym.Env):
         is_shaped = str(r_cfg.reward_profile).lower() == "shaped"
 
         for j in range(self.num_uavs):
-            if was_arrived[j] and p_cfg.stop_on_arrival:
-                # Absorbing goal state yields identically zero step shaping
+            if is_stopped_mask[j] and p_cfg.stop_on_arrival:
                 individual_rewards[j] = 0.0
                 continue
 
-            curr_d = float(np.linalg.norm(self.positions[j] - self.stations[j]))
+            curr_d = curr_dists[j]
             r_prog = r_cfg.w_progress * (self._prev_d_stations[j] - curr_d)
             r_arr = r_cfg.w_arrival if newly_arrived[j] else 0.0
             r_time = r_cfg.w_time if not self.arrived_flags[j] else 0.0
@@ -567,24 +678,30 @@ class MultiUAVEnv(gym.Env):
             r_near_peer = 0.0
             r_bound = 0.0
             if is_shaped:
-                min_c_j = compute_min_obstacle_clearance_3d(self.positions[j], norm_obs, margin=0.0, default_if_empty=50.0)
+                min_c_j = self._last_obs_scans[j][0]
                 if min_c_j < 8.0:
                     r_near_obs = r_cfg.w_near_obstacle * ((8.0 - max(0.0, min_c_j)) / 8.0)
 
-                min_peer_d = min(
-                    [float(np.linalg.norm(self.positions[j] - self.positions[k])) for k in range(self.num_uavs) if k != j],
-                    default=100.0,
-                )
+                px_j, py_j, pz_j = float(self.positions[j][0]), float(self.positions[j][1]), float(self.positions[j][2])
+                min_peer_d = 100.0
+                for k in range(self.num_uavs):
+                    if k != j:
+                        d_jk = math.sqrt(
+                            (px_j - float(self.positions[k][0])) ** 2
+                            + (py_j - float(self.positions[k][1])) ** 2
+                            + (pz_j - float(self.positions[k][2])) ** 2
+                        )
+                        if d_jk < min_peer_d:
+                            min_peer_d = d_jk
                 peer_thresh = 1.5 * p_cfg.d_safe
                 if min_peer_d < peer_thresh:
                     r_near_peer = r_cfg.w_near_peer * ((peer_thresh - max(0.0, min_peer_d)) / peer_thresh)
 
-                p_j = self.positions[j]
                 d_wall = min(
-                    p_j[0] - self.bounds[0],
-                    self.bounds[1] - p_j[0],
-                    p_j[1] - self.bounds[2],
-                    self.bounds[3] - p_j[1],
+                    px_j - self.bounds[0],
+                    self.bounds[1] - px_j,
+                    py_j - self.bounds[2],
+                    self.bounds[3] - py_j,
                 )
                 if d_wall < 12.0:
                     r_bound = r_cfg.w_boundary * ((12.0 - max(0.0, d_wall)) / 12.0)
@@ -623,15 +740,22 @@ class MultiUAVEnv(gym.Env):
         team_reward = float(r_fleet + r_obs_col + r_peer_col + r_interv)
         reward = float(sum(individual_rewards.values()) + team_reward)
 
-        # Distribute team terms fairly to individual rewards for independent baselines (IPPO)
-        team_per_uav = team_reward / max(1, self.num_uavs)
-        for j in range(self.num_uavs):
-            if not (was_arrived[j] and p_cfg.stop_on_arrival):
-                individual_rewards[j] += team_per_uav
+        sharing = str(getattr(r_cfg, "reward_sharing", "hybrid")).lower()
+        if sharing in ("matched_team", "team"):
+            # Identical matched-reward setting for fair CTDE vs DTDE comparison:
+            # every active UAV optimizes the exact team objective share (sum == reward).
+            active_ids = [j for j in range(self.num_uavs) if not (is_stopped_mask[j] and p_cfg.stop_on_arrival)]
+            denom = max(1, len(active_ids))
+            shared_val = reward / float(denom)
+            for j in range(self.num_uavs):
+                individual_rewards[j] = shared_val if j in active_ids else 0.0
+        else:
+            team_per_uav = team_reward / max(1, self.num_uavs)
+            for j in range(self.num_uavs):
+                if not (is_stopped_mask[j] and p_cfg.stop_on_arrival):
+                    individual_rewards[j] += team_per_uav
 
-        self._prev_d_stations = {
-            j: float(np.linalg.norm(self.positions[j] - self.stations[j])) for j in range(self.num_uavs)
-        }
+        self._prev_d_stations = curr_dists
 
         terminated = False
         if p_cfg.terminate_on_arrival and all_arrived_now:
@@ -642,58 +766,88 @@ class MultiUAVEnv(gym.Env):
         truncated = self.current_step >= self.episode_length
         done = terminated or truncated
 
-        final_arrived = {
-            j: float(np.linalg.norm(self.positions[j] - self.stations[j])) <= p_cfg.reach_tolerance
-            for j in range(self.num_uavs)
-        }
-        fleet_mission_success = all(final_arrived.values())
+        final_arrived = {j: curr_dists[j] <= p_cfg.reach_tolerance for j in range(self.num_uavs)}
+        fleet_arrived = all(final_arrived.values())
+        collision_free_fleet_success = fleet_arrived and (self.episode_actual_collisions == 0)
+        phys_clean_fleet_success = fleet_arrived and (self.episode_physical_collisions == 0)
+        fleet_mission_success = collision_free_fleet_success
 
-        info = {
+        info: Dict[str, Any] = {
             "step_energy": step_prop_energy,
             "propulsion_energy": step_prop_energy,
-            "per_uav_prop_energy": per_uav_prop_energy,
-            "per_uav_smoothness": per_uav_smoothness,
             "uavs_on_station": sum(1 for v in final_arrived.values() if v),
             "all_arrived": all_arrived_now,
+            "fleet_arrived": fleet_arrived,
+            "collision_free_fleet_success": collision_free_fleet_success,
+            "physical_collision_free_fleet_success": phys_clean_fleet_success,
             "fleet_mission_success": fleet_mission_success,
             "arrival_rate": float(sum(1 for a in self.first_arrival_steps.values() if a is not None) / self.num_uavs * 100.0),
             "final_arrival_rate": float(sum(1 for v in final_arrived.values() if v) / self.num_uavs * 100.0),
-            "first_arrival_steps": dict(self.first_arrival_steps),
-            "arrival_steps": dict(self.first_arrival_steps),
-            "arrival_times": dict(self.arrival_times),
             "arrived_flags": dict(self.arrived_flags),
-            "was_arrived": was_arrived,
+            "was_arrived": dict(is_stopped_mask),
             "final_arrived": final_arrived,
-            "station_held": dict(self.station_held),
-            "energy_to_goal": dict(self.energy_to_goal),
             "fleet_energy_to_goal": float(sum(self.energy_to_goal.values())),
-            "path_length_to_goal": dict(self.path_length_to_goal),
             "fleet_path_length_to_goal": float(sum(self.path_length_to_goal.values())),
-            "service_energy": dict(self.service_energy),
-            "fleet_service_energy": float(sum(self.service_energy.values())),
             "safety_interventions": interventions,
             "proposed_collisions": safety_stats["proposed_collisions"],
             "proposed_obstacle_collisions": safety_stats["proposed_obstacle_collisions"],
             "proposed_peer_collisions": safety_stats["proposed_peer_collisions"],
+            "prevented_collisions": safety_stats["prevented_collisions"],
+            "prevented_obstacle_collisions": safety_stats["prevented_obstacle_collisions"],
+            "prevented_peer_collisions": safety_stats["prevented_peer_collisions"],
+            "physical_collisions": safety_stats["physical_collisions"],
+            "physical_obstacle_collisions": safety_stats["physical_obstacle_collisions"],
+            "physical_peer_collisions": safety_stats["physical_peer_collisions"],
+            "safety_margin_violations": safety_stats["safety_margin_violations"],
+            "obstacle_margin_violations": safety_stats["obstacle_margin_violations"],
+            "peer_margin_violations": safety_stats["peer_margin_violations"],
             "actual_collisions": safety_stats["actual_collisions"],
             "actual_obstacle_collisions": safety_stats["actual_obstacle_collisions"],
             "actual_peer_collisions": safety_stats["actual_peer_collisions"],
+            "velocity_limit_violations": safety_stats["velocity_limit_violations"],
+            "acceleration_limit_violations": safety_stats["acceleration_limit_violations"],
+            "emergency_braking_events": safety_stats["emergency_braking_events"],
+            "max_executed_speed": safety_stats["max_executed_speed"],
+            "max_executed_accel": safety_stats["max_executed_accel"],
+            "kinematic_limits_verified": safety_stats["kinematic_limits_verified"],
             "safety_filter_verified": safety_stats["safety_filter_verified"],
             "min_obstacle_clearance": safety_stats["min_obstacle_clearance"],
             "min_inter_uav_separation": safety_stats["min_inter_uav_separation"],
-            "goal_distances": {j: float(np.linalg.norm(self.positions[j] - self.stations[j])) for j in range(self.num_uavs)},
-            "fleet_mean_goal_error": float(np.mean([np.linalg.norm(self.positions[j] - self.stations[j]) for j in range(self.num_uavs)])),
             "terminated": terminated,
             "truncated": truncated,
             "individual_rewards": individual_rewards,
             "team_reward": team_reward,
             "reward_components": comp_sums,
         }
-        return self._get_observations(), self._get_global_state(), reward, done, info
+
+        if not self.lightweight_telemetry:
+            info.update({
+                "per_uav_prop_energy": per_uav_prop_energy,
+                "per_uav_smoothness": per_uav_smoothness,
+                "first_arrival_steps": dict(self.first_arrival_steps),
+                "arrival_steps": dict(self.first_arrival_steps),
+                "arrival_times": dict(self.arrival_times),
+                "station_held": dict(self.station_held),
+                "energy_to_goal": dict(self.energy_to_goal),
+                "path_length_to_goal": dict(self.path_length_to_goal),
+                "service_energy": dict(self.service_energy),
+                "fleet_service_energy": float(sum(self.service_energy.values())),
+                "goal_distances": curr_dists,
+                "fleet_mean_goal_error": float(np.mean(list(curr_dists.values()))),
+            })
+
+        return reward, done, info
+
+    def step(self, actions: Dict[int, Any]) -> Tuple[Dict[int, np.ndarray], np.ndarray, float, bool, Dict[str, Any]]:
+        """Executes one synchronized multi-UAV navigation step and builds obs/state once."""
+        reward, done, info = self._step_physics(actions)
+        state = self._get_global_state() if self.build_state else np.zeros(self.state_dim, dtype=np.float32)
+        return self._get_observations(), state, reward, done, info
 
     def _get_observations(self) -> Dict[int, np.ndarray]:
         rem_time = max(0.0, float(self.episode_length - self.current_step)) / max(1.0, float(self.episode_length))
         peer_alive = {j: not self.collided_uavs.get(j, False) for j in range(self.num_uavs)}
+        scans = self._last_obs_scans
         return {
             j: build_navigation_uav_obs(
                 spec=self.obs_spec,
@@ -701,10 +855,11 @@ class MultiUAVEnv(gym.Env):
                 positions=self.positions,
                 velocities=self.velocities,
                 goal_pos=self.stations[j],
-                obstacles=self.active_obstacles,
+                obstacles=self._obs_table,
                 arrived=self.arrived_flags.get(j, False),
                 remaining_time_frac=rem_time,
                 peer_alive=peer_alive,
+                precomputed_obs_scan=scans.get(j),
             )
             for j in range(self.num_uavs)
         }
@@ -716,9 +871,10 @@ class MultiUAVEnv(gym.Env):
             positions=self.positions,
             velocities=self.velocities,
             goals=self.stations,
-            obstacles=self.active_obstacles,
+            obstacles=self._obs_table,
             arrived_map=self.arrived_flags,
             collided_map=self.collided_uavs,
             remaining_time_frac=rem_time,
             coarse_map_vec=self._coarse_map_vec,
+            precomputed_obs_scans=self._last_obs_scans,
         )

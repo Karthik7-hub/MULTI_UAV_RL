@@ -5,6 +5,7 @@ __pycache__/
 *.so
 
 # Caches and testing
+.cache/
 .pytest_cache/
 .coverage
 htmlcov/

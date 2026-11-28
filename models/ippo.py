@@ -48,11 +48,12 @@ class LocalCriticNetwork(nn.Module):
 
 
 class IPPORolloutBuffer:
-    """Multi-episode DTDE Rollout Buffer storing per-agent trajectories & values."""
+    """Multi-episode & Vectorized Multi-Env DTDE Rollout Buffer storing per-agent trajectories."""
 
-    def __init__(self, obs_dim: int, num_uavs: int = 4):
+    def __init__(self, obs_dim: int, num_uavs: int = 4, num_envs: int = 1):
         self.obs_dim = int(obs_dim)
         self.num_uavs = int(num_uavs)
+        self.num_envs = int(num_envs)
         self.clear()
 
     def clear(self) -> None:
@@ -62,10 +63,11 @@ class IPPORolloutBuffer:
         self.rewards: List[np.ndarray] = []
         self.values: List[np.ndarray] = []
         self.active_masks: List[np.ndarray] = []
-        self.dones: List[float] = []
-        self.episode_ends: List[bool] = []
-        self.terminateds: List[bool] = []
+        self.dones: List[Any] = []
+        self.episode_ends: List[Any] = []
+        self.terminateds: List[Any] = []
         self.boundary_next_vals: List[np.ndarray] = []
+        self.is_batch_mode: bool = False
         self.advantages: Optional[np.ndarray] = None
         self.returns: Optional[np.ndarray] = None
 
@@ -116,8 +118,46 @@ class IPPORolloutBuffer:
         self.terminateds.append(is_term)
         self.boundary_next_vals.append(next_arr)
 
-    def finish_episode(self, last_values_dict: Optional[Dict[int, float]] = None, terminated: bool = False) -> None:
+    def add_batch(
+        self,
+        obs_arr: np.ndarray,
+        acts_arr: np.ndarray,
+        lp_arr: np.ndarray,
+        rew_arr: np.ndarray,
+        dones_arr: np.ndarray,
+        val_arr: np.ndarray,
+        terms_arr: np.ndarray,
+        next_vals_arr: np.ndarray,
+        active_mask_arr: Optional[np.ndarray] = None,
+    ) -> None:
+        """Stores one vectorized transition across E parallel environments: (E, N, ...)."""
+        self.is_batch_mode = True
+        self.num_envs = int(obs_arr.shape[0])
+        self.obs.append(np.asarray(obs_arr, dtype=np.float32))
+        self.actions.append(np.asarray(acts_arr, dtype=np.float32))
+        self.log_probs.append(np.asarray(lp_arr, dtype=np.float32))
+        self.rewards.append(np.asarray(rew_arr, dtype=np.float32))
+        self.values.append(np.asarray(val_arr, dtype=np.float32))
+        self.active_masks.append(
+            np.asarray(active_mask_arr, dtype=np.float32)
+            if active_mask_arr is not None
+            else np.ones((self.num_envs, self.num_uavs), dtype=np.float32)
+        )
+        self.dones.append(np.asarray(dones_arr, dtype=np.float32))
+        self.episode_ends.append(np.asarray(dones_arr, dtype=bool))
+        self.terminateds.append(np.asarray(terms_arr, dtype=bool))
+        self.boundary_next_vals.append(np.asarray(next_vals_arr, dtype=np.float32))
+
+    def finish_episode(self, last_values_dict: Any = None, terminated: bool = False) -> None:
         if not self.rewards:
+            return
+        if self.is_batch_mode:
+            self.episode_ends[-1] = np.ones((self.num_envs,), dtype=bool)
+            self.terminateds[-1] = np.full((self.num_envs,), bool(terminated), dtype=bool)
+            if terminated or last_values_dict is None:
+                self.boundary_next_vals[-1] = np.zeros((self.num_envs, self.num_uavs), dtype=np.float32)
+            else:
+                self.boundary_next_vals[-1] = np.asarray(last_values_dict, dtype=np.float32).reshape(self.num_envs, self.num_uavs)
             return
         self.episode_ends[-1] = True
         self.terminateds[-1] = bool(terminated)
@@ -130,7 +170,7 @@ class IPPORolloutBuffer:
 
     def compute_returns_and_advantages(
         self,
-        last_values: Optional[Dict[int, float]] = None,
+        last_values: Any = None,
         gamma: float = 0.99,
         gae_lambda: float = 0.95,
     ) -> None:
@@ -138,6 +178,37 @@ class IPPORolloutBuffer:
         if T == 0:
             self.advantages = np.zeros((0, self.num_uavs), dtype=np.float32)
             self.returns = np.zeros((0, self.num_uavs), dtype=np.float32)
+            return
+
+        if self.is_batch_mode:
+            E, N = self.num_envs, self.num_uavs
+            rews = np.asarray(self.rewards, dtype=np.float32)        # (T, E, N)
+            vals = np.asarray(self.values, dtype=np.float32)         # (T, E, N)
+            ends = np.asarray(self.episode_ends, dtype=bool).copy()  # (T, E)
+            terms = np.asarray(self.terminateds, dtype=bool).copy()  # (T, E)
+            bnv = np.asarray(self.boundary_next_vals, dtype=np.float32).copy()  # (T, E, N)
+
+            lv = np.zeros((E, N), dtype=np.float32) if last_values is None else np.asarray(last_values, dtype=np.float32).reshape(E, N)
+            for e in range(E):
+                if not ends[-1, e]:
+                    ends[-1, e] = True
+                    terms[-1, e] = False
+                    bnv[-1, e] = lv[e]
+
+            adv = np.zeros((T, E, N), dtype=np.float32)
+            gae = np.zeros((E, N), dtype=np.float32)
+            for t in reversed(range(T)):
+                end_t = ends[t][:, None]      # (E, 1)
+                term_t = terms[t][:, None]    # (E, 1)
+                gae = np.where(end_t, 0.0, gae)
+                term_nv = np.where(term_t, 0.0, bnv[t])
+                next_v = np.where(end_t, term_nv, vals[t + 1] if t + 1 < T else term_nv)
+                delta = rews[t] + gamma * next_v - vals[t]
+                gae = delta + gamma * gae_lambda * gae
+                adv[t] = gae
+
+            self.advantages = adv
+            self.returns = (adv + vals).astype(np.float32)
             return
 
         adv = np.zeros((T, self.num_uavs), dtype=np.float32)
@@ -230,9 +301,29 @@ class IPPOAgent:
     @torch.no_grad()
     def get_values(self, obs_dict: Dict[int, np.ndarray]) -> Dict[int, float]:
         obs_batch = np.stack([np.asarray(obs_dict[j], dtype=np.float32) for j in range(self.num_uavs)], axis=0)
-        t_obs = torch.tensor(obs_batch, dtype=torch.float32, device=self.device)
+        t_obs = torch.as_tensor(obs_batch, dtype=torch.float32, device=self.device)
         vals = self.critic(t_obs).cpu().numpy()
         return {j: float(vals[j]) for j in range(self.num_uavs)}
+
+    @torch.no_grad()
+    def get_values_batch(self, obs_batch: np.ndarray) -> np.ndarray:
+        obs_arr = np.asarray(obs_batch, dtype=np.float32)
+        orig_shape = obs_arr.shape
+        t_obs = torch.as_tensor(obs_arr.reshape(-1, self.obs_dim), dtype=torch.float32, device=self.device)
+        return self.critic(t_obs).cpu().numpy().astype(np.float32).reshape(*orig_shape[:-1])
+
+    @torch.no_grad()
+    def select_actions_batch(
+        self, obs_batch: np.ndarray, deterministic: bool = False
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        obs_arr = np.asarray(obs_batch, dtype=np.float32)
+        orig_shape = obs_arr.shape
+        t_obs = torch.as_tensor(obs_arr.reshape(-1, self.obs_dim), dtype=torch.float32, device=self.device)
+        raw_acts, lp = self.actor.sample_action(t_obs, deterministic=deterministic)
+        return (
+            raw_acts.cpu().numpy().astype(np.float32).reshape(*orig_shape[:-1], 3),
+            lp.cpu().numpy().astype(np.float32).reshape(*orig_shape[:-1]),
+        )
 
     @torch.no_grad()
     def select_actions(
@@ -245,7 +336,7 @@ class IPPOAgent:
             raise ValueError(
                 f"Observation dimension mismatch: IPPO expects obs_dim={self.obs_dim}, got {obs_batch.shape[1]}."
             )
-        t_obs = torch.tensor(obs_batch, dtype=torch.float32, device=self.device)
+        t_obs = torch.as_tensor(obs_batch, dtype=torch.float32, device=self.device)
         raw_acts, lp = self.actor.sample_action(t_obs, deterministic=deterministic)
         raw_np = raw_acts.cpu().numpy().astype(np.float32)
         lp_np = lp.cpu().numpy()
@@ -254,7 +345,7 @@ class IPPOAgent:
             log_probs[j] = float(lp_np[j])
         return actions, log_probs
 
-    def update(self, buffer: Optional[IPPORolloutBuffer] = None) -> Dict[str, float]:
+    def update(self, buffer: Optional[IPPORolloutBuffer] = None, kl_stop_threshold: Optional[float] = None) -> Dict[str, float]:
         buf = buffer if buffer is not None else self.buffer
         T = len(buf)
         if T == 0 or buf.advantages is None or buf.returns is None:
@@ -271,11 +362,11 @@ class IPPOAgent:
                 "critic_grad_norm": 0.0,
             }
 
-        obs_t = torch.tensor(np.asarray(buf.obs, dtype=np.float32), device=self.device).reshape(-1, self.obs_dim)
-        acts_t = torch.tensor(np.asarray(buf.actions, dtype=np.float32), device=self.device).reshape(-1, 3)
-        old_lp_t = torch.tensor(np.asarray(buf.log_probs, dtype=np.float32), device=self.device).reshape(-1)
+        obs_t = torch.as_tensor(np.asarray(buf.obs, dtype=np.float32).reshape(-1, self.obs_dim), device=self.device)
+        acts_t = torch.as_tensor(np.asarray(buf.actions, dtype=np.float32).reshape(-1, 3), device=self.device)
+        old_lp_t = torch.as_tensor(np.asarray(buf.log_probs, dtype=np.float32).reshape(-1), device=self.device)
         mask_np = np.asarray(buf.active_masks, dtype=np.float32).reshape(-1) if buf.active_masks else np.ones(obs_t.shape[0], dtype=np.float32)
-        mask_t = torch.tensor(mask_np, dtype=torch.float32, device=self.device)
+        mask_t = torch.as_tensor(mask_np, dtype=torch.float32, device=self.device)
 
         adv_np = np.asarray(buf.advantages, dtype=np.float32).reshape(-1)
         ret_np = np.asarray(buf.returns, dtype=np.float32).reshape(-1)
@@ -292,26 +383,34 @@ class IPPOAgent:
             explained_var = 0.0
             adv_norm = adv_np
 
-        adv_t = torch.tensor(adv_norm, dtype=torch.float32, device=self.device)
-        ret_t = torch.tensor(ret_np, dtype=torch.float32, device=self.device)
+        adv_t = torch.as_tensor(adv_norm, dtype=torch.float32, device=self.device)
+        ret_t = torch.as_tensor(ret_np, dtype=torch.float32, device=self.device)
 
         N_total = obs_t.shape[0]
-        mb_size = max(1, min(self.batch_size, N_total))
-        actor_losses, critic_losses, entropies, kls, clips, a_gnorms, c_gnorms = [], [], [], [], [], [], []
+        # Match per-agent batch granularity to MAPPO (batch_size * num_uavs agent transitions per mini-batch)
+        mb_size = max(1, min(self.batch_size * self.num_uavs, N_total))
+        actor_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        critic_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        ent_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        kl_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        clip_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        agn_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        cgn_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+        n_updates = 0
 
         for _ in range(self.ppo_epochs):
-            perm = np.random.permutation(N_total)
+            perm_t = torch.randperm(N_total, device=self.device)
+            ep_kl_acc = torch.zeros((), dtype=torch.float64, device=self.device)
+            ep_batches = 0
             for start in range(0, N_total, mb_size):
-                idx = torch.tensor(perm[start : start + mb_size], dtype=torch.long, device=self.device)
+                idx = perm_t[start : start + mb_size]
+                if idx.numel() == 0:
+                    continue
                 mb_m = mask_t[idx]
                 m_sum = mb_m.sum().clamp_min(1.0)
                 new_lp, ent = self.actor.evaluate_actions(obs_t[idx], acts_t[idx])
                 log_ratio = torch.clamp(new_lp - old_lp_t[idx], -20.0, 20.0)
                 ratio = torch.exp(log_ratio)
-
-                with torch.no_grad():
-                    kls.append(float((((ratio - 1.0) - log_ratio) * mb_m).sum().item() / m_sum.item()))
-                    clips.append(float((((ratio - 1.0).abs() > self.clip_epsilon).float() * mb_m).sum().item() / m_sum.item()))
 
                 surr1 = ratio * adv_t[idx]
                 surr2 = torch.clamp(ratio, 1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon) * adv_t[idx]
@@ -321,34 +420,48 @@ class IPPOAgent:
 
                 self.actor_opt.zero_grad()
                 total_a.backward()
-                a_gnorms.append(float(nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm).item()))
+                a_gn = nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
                 self.actor_opt.step()
 
                 val_pred = self.critic(obs_t[idx])
                 c_loss = 0.5 * (((val_pred - ret_t[idx]) ** 2) * mb_m).sum() / m_sum * self.value_loss_coef
                 self.critic_opt.zero_grad()
                 c_loss.backward()
-                c_gnorms.append(float(nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm).item()))
+                c_gn = nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
                 self.critic_opt.step()
 
-                actor_losses.append(float(p_loss.item()))
-                critic_losses.append(float(c_loss.item()))
-                entropies.append(float(ent_mean.item()))
+                with torch.no_grad():
+                    mb_kl = (((ratio - 1.0) - log_ratio) * mb_m).sum() / m_sum
+                    mb_clip = (((ratio - 1.0).abs() > self.clip_epsilon).float() * mb_m).sum() / m_sum
+                    actor_acc += p_loss.detach()
+                    critic_acc += c_loss.detach()
+                    ent_acc += ent_mean.detach()
+                    kl_acc += mb_kl
+                    ep_kl_acc += mb_kl
+                    clip_acc += mb_clip
+                    agn_acc += a_gn
+                    cgn_acc += c_gn
+                    n_updates += 1
+                    ep_batches += 1
+
+            if kl_stop_threshold is not None and ep_batches > 0:
+                if float((ep_kl_acc / ep_batches).item()) > float(kl_stop_threshold):
+                    break
 
         buf.clear()
-        mean_a = float(np.mean(actor_losses)) if actor_losses else 0.0
-        mean_c = float(np.mean(critic_losses)) if critic_losses else 0.0
+        denom = float(max(1, n_updates))
+        stats_cpu = torch.stack([actor_acc, critic_acc, ent_acc, kl_acc, clip_acc, agn_acc, cgn_acc]).cpu().numpy() / denom
         return {
-            "actor_loss": mean_a,
-            "critic_loss": mean_c,
-            "policy_loss": mean_a,
-            "value_loss": mean_c,
+            "actor_loss": float(stats_cpu[0]),
+            "critic_loss": float(stats_cpu[1]),
+            "policy_loss": float(stats_cpu[0]),
+            "value_loss": float(stats_cpu[1]),
             "explained_variance": explained_var,
-            "entropy": float(np.mean(entropies)) if entropies else 0.0,
-            "approx_kl": float(np.mean(kls)) if kls else 0.0,
-            "clip_fraction": float(np.mean(clips)) if clips else 0.0,
-            "actor_grad_norm": float(np.mean(a_gnorms)) if a_gnorms else 0.0,
-            "critic_grad_norm": float(np.mean(c_gnorms)) if c_gnorms else 0.0,
+            "entropy": float(stats_cpu[2]),
+            "approx_kl": float(stats_cpu[3]),
+            "clip_fraction": float(stats_cpu[4]),
+            "actor_grad_norm": float(stats_cpu[5]),
+            "critic_grad_norm": float(stats_cpu[6]),
         }
 
     def save_checkpoint(self, path: str, extra_metadata: Optional[Dict[str, Any]] = None) -> None:

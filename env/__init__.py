@@ -13,6 +13,7 @@ from env.geometry import (
 from env.multi_uav_env import MultiUAVEnv
 from env.safety_filter import SafetyFilter, compute_min_clearance
 from env.astar_guided_env import AStarGuidedEnv, combine_guided_movement
+from env.vec_env import SubprocVectorNavEnv, SyncVectorNavEnv, make_vec_env
 
 __all__ = [
     "AStarGuidedEnv",
@@ -20,10 +21,13 @@ __all__ = [
     "MultiUAVEnv",
     "NormalizedObstacle",
     "SafetyFilter",
+    "SubprocVectorNavEnv",
+    "SyncVectorNavEnv",
     "combine_guided_movement",
     "compute_min_clearance",
     "compute_min_obstacle_clearance_3d",
     "is_point_valid_3d",
+    "make_vec_env",
     "normalize_obstacles",
     "obstacle_surface_distance_and_vector_3d",
     "parse_obstacle",

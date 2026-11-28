@@ -5,6 +5,7 @@ Supports finite-height cylinders and 3D spheres via `env.geometry`, continuous
 navigation-only flat A*, HPA*, and hybrid MAPPO residual controllers.
 """
 
+from collections import OrderedDict
 import heapq
 import math
 import time
@@ -17,7 +18,7 @@ from env.geometry import (
     normalize_obstacles,
     segment_intersects_any_obstacle_3d,
 )
-from env.observation_builder import compute_path_deviation_and_remaining
+from env.observation_builder import PrecomputedPolyline, compute_path_deviation_and_remaining
 from env.safety_filter import SafetyFilter, compute_min_clearance
 
 class GeometricDetourPlanner:
@@ -76,15 +77,20 @@ class AStar3DPlanner:
     - Operates on a 3D discretized grid with 26-connected spatial neighbor transitions.
     - Evaluates priority f(n) = g(n) + h(n), where h(n) = Euclidean distance to goal.
     - Collision checks against 3D cylindrical and spherical obstacles (finite height, radius + eff_margin).
-    - Employs continuous segment validation and line-of-sight shortcutting.
+    - Employs continuous segment validation, line-of-sight shortcutting, and fair static voxel caching.
     """
+
+    _STATIC_GRID_CACHE: "OrderedDict[Tuple[Any, ...], Tuple[np.ndarray, int]]" = OrderedDict()
+    _MAX_GRID_CACHE: int = 128
+
     def __init__(
         self,
         obstacles: List[Any],
         bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 20.0, 100.0),
         grid_res: float = 3.0,
         d_safe: float = 8.0,
-        obstacle_margin: float = 2.0
+        obstacle_margin: float = 2.0,
+        use_grid_cache: bool = True,
     ):
         self.obstacles = list(obstacles)
         self._norm_obstacles = normalize_obstacles(self.obstacles)
@@ -93,9 +99,60 @@ class AStar3DPlanner:
         self.d_safe = float(d_safe)
         self.obstacle_margin = float(obstacle_margin)
         self.eff_margin = (self.d_safe / 2.0) + self.obstacle_margin
+        self.use_grid_cache = bool(use_grid_cache)
         self.last_planning_time_ms: float = 0.0
+        self.last_query_time_ms: float = 0.0
+        self.cold_start_prep_ms: float = 0.0
+        self.static_grid_hit: bool = False
+        self.graph_memory_bytes: int = 0
         self.last_expansions: int = 0
         self.last_explored: List[Tuple[float, float, float]] = []
+        self._valid_grid: Optional[np.ndarray] = None
+
+        if self.use_grid_cache and max(self.bounds[1] - self.bounds[0], self.bounds[3] - self.bounds[2]) >= 80.0:
+            self._init_static_voxel_cache()
+
+    def _init_static_voxel_cache(self) -> None:
+        t0 = time.perf_counter()
+        key = (self.bounds, round(self.grid_res, 6), round(self.eff_margin, 6), self._norm_obstacles)
+        cached = self._STATIC_GRID_CACHE.get(key)
+        if cached is not None:
+            self._STATIC_GRID_CACHE.move_to_end(key)
+            self._valid_grid, self.graph_memory_bytes = cached
+            self.static_grid_hit = True
+            self.cold_start_prep_ms = (time.perf_counter() - t0) * 1000.0
+            return
+
+        x0, x1, y0, y1, z0, z1 = self.bounds
+        res = self.grid_res
+        nx = max(1, int(math.floor((x1 - x0 + 1e-6) / res)) + 1)
+        ny = max(1, int(math.floor((y1 - y0 + 1e-6) / res)) + 1)
+        nz = max(1, int(math.floor((z1 - z0 + 1e-6) / res)) + 1)
+        valid = np.ones((nx, ny, nz), dtype=bool)
+        if self._norm_obstacles:
+            xs = (x0 + np.arange(nx, dtype=np.float32) * res)[:, None, None]
+            ys = (y0 + np.arange(ny, dtype=np.float32) * res)[None, :, None]
+            zs = (z0 + np.arange(nz, dtype=np.float32) * res)[None, None, :]
+            for obs in self._norm_obstacles:
+                er = obs.radius + self.eff_margin
+                if obs.kind == "sphere":
+                    valid &= ((xs - obs.cx) ** 2 + (ys - obs.cy) ** 2 + (zs - obs.cz) ** 2) >= (er * er)
+                else:
+                    zm = (zs >= obs.z_min - self.eff_margin) & (zs <= obs.z_max + self.eff_margin)
+                    xym = ((xs - obs.cx) ** 2 + (ys - obs.cy) ** 2) < (er * er)
+                    valid &= ~(xym & zm)
+        nbytes = int(valid.nbytes)
+        self._STATIC_GRID_CACHE[key] = (valid, nbytes)
+        if len(self._STATIC_GRID_CACHE) > self._MAX_GRID_CACHE:
+            self._STATIC_GRID_CACHE.popitem(last=False)
+        self._valid_grid = valid
+        self.graph_memory_bytes = nbytes
+        self.static_grid_hit = False
+        self.cold_start_prep_ms = (time.perf_counter() - t0) * 1000.0
+
+    @classmethod
+    def clear_grid_cache(cls) -> None:
+        cls._STATIC_GRID_CACHE.clear()
 
     def is_point_valid(self, p: Any) -> bool:
         """Checks airspace bounds and finite-height cylinder/sphere obstacle containment."""
@@ -216,6 +273,10 @@ class AStar3DPlanner:
         norm_obs = self._norm_obstacles
         bounds = self.bounds
         eff_margin = self.eff_margin
+        x0, x1, y0, y1, z0, z1 = bounds
+        vgrid = self._valid_grid
+        vx_n, vy_n, vz_n = vgrid.shape if vgrid is not None else (0, 0, 0)
+        inv_res = 1.0 / res
 
         while open_set and expansions < max_expansions:
             _, curr_g, curr_node = heapq.heappop(open_set)
@@ -234,17 +295,28 @@ class AStar3DPlanner:
                 break
 
             for dx, dy, dz, step_cost in directions:
-                neighbor = (
-                    round(cx + dx, 4),
-                    round(cy + dy, 4),
-                    round(cz + dz, 4),
-                )
+                nx = round(cx + dx, 4)
+                ny = round(cy + dy, 4)
+                nz = round(cz + dz, 4)
+                neighbor = (nx, ny, nz)
                 if neighbor in closed:
+                    continue
+                if nx < x0 or nx > x1 or ny < y0 or ny > y1 or nz < z0 or nz > z1:
                     continue
                 tentative_g = curr_g + step_cost
                 if tentative_g >= g_score.get(neighbor, float("inf")):
                     continue
-                if not is_point_valid_3d(neighbor, norm_obs, bounds=bounds, margin=eff_margin):
+
+                if vgrid is not None:
+                    ix = int(round((nx - x0) * inv_res))
+                    iy = int(round((ny - y0) * inv_res))
+                    iz = int(round((nz - z0) * inv_res))
+                    if 0 <= ix < vx_n and 0 <= iy < vy_n and 0 <= iz < vz_n and abs((nx - x0) - ix * res) < 1e-2 and abs((ny - y0) - iy * res) < 1e-2 and abs((nz - z0) - iz * res) < 1e-2:
+                        if not vgrid[ix, iy, iz]:
+                            continue
+                    elif not is_point_valid_3d(neighbor, norm_obs, bounds=bounds, margin=eff_margin):
+                        continue
+                elif not is_point_valid_3d(neighbor, norm_obs, bounds=bounds, margin=eff_margin):
                     continue
 
                 # Corner-clipping protection: ensure diagonal transitions do not clip obstacle corners
@@ -253,7 +325,6 @@ class AStar3DPlanner:
 
                 came_from[neighbor] = curr_node
                 g_score[neighbor] = tentative_g
-                nx, ny, nz = neighbor
                 h_score = math.sqrt((nx - gx) ** 2 + (ny - gy) ** 2 + (nz - gz) ** 2)
                 heapq.heappush(open_set, (tentative_g + h_score, tentative_g, neighbor))
 
@@ -297,6 +368,7 @@ class AStar3DPlanner:
 
         dt = (time.perf_counter() - t0) * 1000.0
         self.last_planning_time_ms = dt
+        self.last_query_time_ms = dt
         if not all(self.is_segment_valid(a, b) for a, b in zip(smoothed, smoothed[1:])):
             return None, dt, explored
         return smoothed, dt, explored
@@ -324,21 +396,25 @@ class PurePursuit3DController:
         v_max: float = 15.0,
         lookahead_dist: float = 10.0,
         acceptance_radius: float = 5.0,
-        decel_dist: float = 15.0
+        decel_dist: float = 15.0,
+        a_max: float = 2.0,
     ):
         self.waypoints = [np.array(wp, dtype=np.float32) for wp in (waypoints or [])]
         self.v_max = float(v_max)
         self.lookahead_dist = float(lookahead_dist)
         self.acceptance_radius = float(acceptance_radius)
         self.decel_dist = float(decel_dist)
+        self.a_max = float(a_max)
         self.active_wp_idx = 0
         self.consecutive_stalls = 0
+        self.polyline = PrecomputedPolyline(self.waypoints) if len(self.waypoints) >= 2 else None
 
     def reset_tracking(self, new_waypoints: List[np.ndarray]):
         """Resets tracked polyline waypoints after safe replanning."""
         self.waypoints = [np.array(wp, dtype=np.float32) for wp in (new_waypoints or [])]
         self.active_wp_idx = 0
         self.consecutive_stalls = 0
+        self.polyline = PrecomputedPolyline(self.waypoints) if len(self.waypoints) >= 2 else None
 
     def step(self, current_pos: np.ndarray, dt: float = 1.0) -> Tuple[np.ndarray, np.ndarray, int, str]:
         """
@@ -389,9 +465,11 @@ class PurePursuit3DController:
             v_cmd = np.zeros(3, dtype=np.float32)
         else:
             dir_unit = vec_to_target / dist_to_target
-            # Smooth terminal deceleration when approaching final goal
+            # Smooth kinematic terminal deceleration so UAV enters goal zone within a_max
             if dist_to_final < self.decel_dist:
-                speed = self.v_max * max(0.2, dist_to_final / self.decel_dist)
+                d_rem_brake = max(0.0, dist_to_final - 0.85 * self.acceptance_radius)
+                v_brake = math.sqrt(max(0.0, 2.0 * 0.8 * self.a_max * d_rem_brake))
+                speed = min(self.v_max, max(0.15 * self.v_max, min(self.v_max * (dist_to_final / max(1e-4, self.decel_dist)), v_brake)))
             else:
                 speed = self.v_max
             v_cmd = dir_unit * min(speed, dist_to_target / max(1e-6, dt))
@@ -447,6 +525,11 @@ class AStarBaseline:
         self.planned_path_lengths: Dict[int, float] = {}
         self.planning_times_ms: Dict[int, float] = {}
         self.planning_times: Dict[int, float] = {}
+        self.cached_query_times_ms: Dict[int, float] = {}
+        self.replanning_times_ms: Dict[int, float] = {}
+        self.cold_start_prep_ms: float = 0.0
+        self.graph_memory_bytes: int = 0
+        self.static_cache_hit: bool = False
         self.abstract_expansions: Dict[int, int] = {}
         self.fine_expansions: Dict[int, int] = {}
         self.planning_fallbacks: Dict[int, bool] = {}
@@ -560,6 +643,11 @@ class AStarBaseline:
         obs_list = list(getattr(self.env, "active_obstacles", self.env.cfg.airspace.obstacles))
         self.raw_obs = obs_list
         self.planner = self._build_planner(obs_list)
+        self.cold_start_prep_ms = float(getattr(self.planner, "cold_start_prep_ms", 0.0))
+        self.graph_memory_bytes = int(getattr(self.planner, "graph_memory_bytes", 0))
+        self.static_cache_hit = bool(
+            getattr(self.planner, "static_graph_hit", getattr(self.planner, "static_grid_hit", False))
+        )
 
         self.controllers = {}
         self.global_paths = {}
@@ -568,6 +656,8 @@ class AStarBaseline:
         self.planned_path_lengths = {}
         self.planning_times_ms = {}
         self.planning_times = {}
+        self.cached_query_times_ms = {}
+        self.replanning_times_ms = {j: 0.0 for j in range(self.env.num_uavs)}
         self.abstract_expansions = {}
         self.fine_expansions = {}
         self.planning_fallbacks = {}
@@ -590,6 +680,7 @@ class AStarBaseline:
             self.planned_path_lengths[j] = res["planned_length"]
             self.planning_times_ms[j] = res["planning_time_ms"]
             self.planning_times[j] = res["planning_time_ms"]
+            self.cached_query_times_ms[j] = res["planning_time_ms"]
             self.abstract_expansions[j] = res["abstract_expansions"]
             self.fine_expansions[j] = res["fine_expansions"]
             self.planning_fallbacks[j] = res["used_fallback"]
@@ -602,6 +693,7 @@ class AStarBaseline:
                 lookahead_dist=pl_cfg.lookahead_dist,
                 acceptance_radius=p_cfg.reach_tolerance,
                 decel_dist=pl_cfg.decel_dist,
+                a_max=p_cfg.a_max,
             )
 
         self._refresh_reference_commands()
@@ -642,7 +734,9 @@ class AStarBaseline:
         wps = self.controllers[j].waypoints
         dev = 0.0
         if self.path_valid[j] and len(wps) >= 2:
-            dev, _ = compute_path_deviation_and_remaining(pos, wps, self.active_wp_indices[j])
+            dev, _ = compute_path_deviation_and_remaining(
+                pos, wps, self.active_wp_indices[j], polyline=self.controllers[j].polyline
+            )
 
         pl_cfg = self.env.cfg.planner
         need_replan = (
@@ -656,6 +750,7 @@ class AStarBaseline:
         obs_list = list(getattr(self.env, "active_obstacles", self.env.cfg.airspace.obstacles))
         res = self._plan_single_uav(obs_list, pos, self.env.stations[j])
         self.replanning_counts[j] += 1
+        self.replanning_times_ms[j] += res["planning_time_ms"]
         self.planning_times_ms[j] += res["planning_time_ms"]
         self.planning_times[j] = self.planning_times_ms[j]
         self.abstract_expansions[j] += res["abstract_expansions"]

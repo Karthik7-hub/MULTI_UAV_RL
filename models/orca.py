@@ -1,9 +1,13 @@
 """3D Optimal Reciprocal Collision Avoidance (ORCA) Cooperative Navigation Baseline.
 
-Implements global 3D A* + Pure Pursuit preferred velocity generation paired
-with pairwise 3D Reciprocal Velocity Obstacle (ORCA) half-plane constraints
-solved via iterative 3D active-set linear projection, outputting normalized
-movement actions in [-1, 1]^3 compatible with `MultiUAVEnv`.
+Implements global 3D A* + Pure Pursuit preferred velocity generation paired with
+canonical pairwise 3D Reciprocal Velocity Obstacle (ORCA) constraints (van den Berg et al.,
+2011; RVO2-3D) solved via exact incremental spherical-region linear programming
+(`linearProgram1_3d`, `linearProgram2_3d`, `linearProgram3_3d`, and minimum-penetration
+infeasible fallback `linearProgram4_3d`), outputting normalized commands in [-1, 1]^3.
+
+Also tracks exact post-solve half-plane satisfaction, sphere speed-bound satisfaction,
+and LP infeasibility counts for full algorithmic transparency.
 """
 
 import math
@@ -11,62 +15,215 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from env.geometry import (
-    normalize_obstacles,
+    ObstacleTable,
+    compile_obstacle_table,
     obstacle_surface_distance_and_vector_3d,
 )
 from models.astar import AStarBaseline
 
+_ORCA_EPS = 1e-5
 
-def _project_half_planes_3d(
+
+def _solve_1d_along_line(
     planes: List[Tuple[np.ndarray, np.ndarray]],
-    num_eval: int,
+    plane_no: int,
+    line_point: np.ndarray,
+    line_dir: np.ndarray,
+    radius: float,
+    opt_vel: np.ndarray,
+    direction_opt: bool,
+) -> Tuple[bool, np.ndarray]:
+    """RVO2-3D linearProgram1: optimizes along 1D line constrained by sphere radius & planes 0..plane_no-1."""
+    dot_p = float(np.dot(line_point, line_dir))
+    disc = dot_p * dot_p + radius * radius - float(np.dot(line_point, line_point))
+    if disc < 0.0:
+        return False, np.zeros(3, dtype=np.float32)
+
+    sqrt_d = math.sqrt(disc)
+    t_left = -dot_p - sqrt_d
+    t_right = -dot_p + sqrt_d
+
+    for i in range(plane_no):
+        pi, ni = planes[i]
+        denom = float(np.dot(line_dir, ni))
+        numer = float(np.dot(pi - line_point, ni))
+        if abs(denom) <= _ORCA_EPS:
+            if numer > 0.0:
+                return False, np.zeros(3, dtype=np.float32)
+            continue
+        t = numer / denom
+        if denom > 0.0:
+            if t > t_left:
+                t_left = t
+        else:
+            if t < t_right:
+                t_right = t
+        if t_left > t_right + _ORCA_EPS:
+            return False, np.zeros(3, dtype=np.float32)
+
+    if t_left > t_right:
+        t_mid = 0.5 * (t_left + t_right)
+        return True, (line_point + t_mid * line_dir).astype(np.float32)
+
+    if direction_opt:
+        t_opt = t_right if float(np.dot(opt_vel, line_dir)) > 0.0 else t_left
+    else:
+        t_opt = float(np.dot(line_dir, opt_vel - line_point))
+        if t_opt < t_left:
+            t_opt = t_left
+        elif t_opt > t_right:
+            t_opt = t_right
+    return True, (line_point + t_opt * line_dir).astype(np.float32)
+
+
+def _solve_2d_on_plane(
+    planes: List[Tuple[np.ndarray, np.ndarray]],
+    plane_no: int,
+    radius: float,
+    opt_vel: np.ndarray,
+    direction_opt: bool,
+) -> Tuple[bool, np.ndarray]:
+    """RVO2-3D linearProgram2: optimizes on 2D disk formed by plane_no & sphere radius."""
+    p_cur, n_cur = planes[plane_no]
+    d_plane = float(np.dot(p_cur, n_cur))
+    if abs(d_plane) > radius + _ORCA_EPS:
+        return False, np.zeros(3, dtype=np.float32)
+
+    plane_radius_sq = max(0.0, radius * radius - d_plane * d_plane)
+    plane_center = d_plane * n_cur
+
+    if direction_opt:
+        opt_proj = opt_vel - float(np.dot(opt_vel, n_cur)) * n_cur
+        opt_len_sq = float(np.dot(opt_proj, opt_proj))
+        if opt_len_sq <= _ORCA_EPS:
+            result = plane_center.copy()
+        else:
+            result = plane_center + math.sqrt(plane_radius_sq / opt_len_sq) * opt_proj
+    else:
+        opt_proj = opt_vel + float(np.dot(p_cur - opt_vel, n_cur)) * n_cur
+        diff_c = opt_proj - plane_center
+        len_sq = float(np.dot(diff_c, diff_c))
+        if len_sq > plane_radius_sq and len_sq > 1e-12:
+            result = plane_center + math.sqrt(plane_radius_sq / len_sq) * diff_c
+        else:
+            result = opt_proj
+
+    for i in range(plane_no):
+        pi, ni = planes[i]
+        if float(np.dot(ni, pi - result)) > _ORCA_EPS:
+            # Intersect plane i and plane_no along a 3D line
+            cross_dir = np.cross(ni, n_cur)
+            cross_sq = float(np.dot(cross_dir, cross_dir))
+            if cross_sq <= _ORCA_EPS:
+                # Nearly parallel planes: infeasible iff plane_no cannot satisfy plane i
+                return False, result.astype(np.float32)
+            line_dir = cross_dir / math.sqrt(cross_sq)
+            # Vector perpendicular to both line_dir and n_cur lying inside plane_no pointing toward ni
+            in_plane = np.cross(line_dir, n_cur)
+            denom = float(np.dot(ni, in_plane))
+            if abs(denom) <= _ORCA_EPS:
+                return False, result.astype(np.float32)
+            s = float(np.dot(pi - p_cur, ni)) / denom
+            line_point = p_cur + s * in_plane
+            ok, cand = _solve_1d_along_line(planes, i, line_point, line_dir, radius, opt_vel, direction_opt)
+            if not ok:
+                return False, result.astype(np.float32)
+            result = cand
+    return True, result.astype(np.float32)
+
+
+def _solve_infeasible_3d(
+    planes: List[Tuple[np.ndarray, np.ndarray]],
+    num_obs_planes: int,
+    begin_plane: int,
+    radius: float,
+    result: np.ndarray,
+) -> np.ndarray:
+    """RVO2-3D linearProgram4 / LP3 minimum-penetration fallback when constraints are mutually infeasible."""
+    distance = 0.0
+    cur = result.astype(np.float32).copy()
+    for i in range(begin_plane, len(planes)):
+        pi, ni = planes[i]
+        viol = float(np.dot(ni, pi - cur))
+        if viol > distance:
+            # Build projected planes preserving static obstacle planes rigidly at index < num_obs_planes
+            proj_planes: List[Tuple[np.ndarray, np.ndarray]] = []
+            for j in range(num_obs_planes):
+                proj_planes.append(planes[j])
+            for j in range(num_obs_planes, i):
+                pj, nj = planes[j]
+                dot_nn = float(np.dot(ni, nj))
+                if dot_nn >= 1.0 - _ORCA_EPS:
+                    continue
+                if dot_nn <= -1.0 + _ORCA_EPS:
+                    pt_j = 0.5 * (pi + pj)
+                else:
+                    pt_j = pi + (float(np.dot(nj, pi - pj)) / (1.0 - dot_nn)) * ni
+                n_diff = nj - ni
+                nd_len = float(np.linalg.norm(n_diff))
+                if nd_len > 1e-6:
+                    proj_planes.append((pt_j.astype(np.float32), (n_diff / nd_len).astype(np.float32)))
+
+            save_cur = cur.copy()
+            temp_idx = len(proj_planes)
+            proj_planes.append((pi, ni))
+            # Optimize in direction of ni on projected constraints
+            res_cand = cur.copy()
+            failed = False
+            for k in range(len(proj_planes)):
+                pk, nk = proj_planes[k]
+                if float(np.dot(nk, pk - res_cand)) > _ORCA_EPS:
+                    ok, next_res = _solve_2d_on_plane(proj_planes, k, radius, ni, direction_opt=True)
+                    if not ok:
+                        failed = True
+                        break
+                    res_cand = next_res
+            if not failed:
+                cur = res_cand
+            else:
+                cur = save_cur
+            distance = max(distance, float(np.dot(ni, pi - cur)))
+
+    c_norm = float(np.linalg.norm(cur))
+    if c_norm > radius and c_norm > 1e-8:
+        cur = (cur * (radius / c_norm)).astype(np.float32)
+    return cur.astype(np.float32)
+
+
+def solve_orca_3d(
+    planes: List[Tuple[np.ndarray, np.ndarray]],
+    num_obs_planes: int,
     max_speed: float,
     v_pref: np.ndarray,
-) -> np.ndarray:
-    """Solves 3D ORCA minimum-deviation velocity under linear half-planes (p_i, n_i) and ||v|| <= max_speed."""
-    v = np.asarray(v_pref, dtype=np.float32).copy()
-    v_norm = float(np.linalg.norm(v))
+) -> Tuple[np.ndarray, bool, int, bool]:
+    """Solves exact 3D ORCA constraints within ||v|| <= max_speed.
+
+    Returns:
+        (v_sol, used_lp3_infeasible_fallback, halfplane_violations, speed_violated)
+    """
+    v_opt = np.asarray(v_pref, dtype=np.float32).copy()
+    v_norm = float(np.linalg.norm(v_opt))
     if v_norm > max_speed and v_norm > 1e-8:
-        v = v * (max_speed / v_norm)
+        v_opt = (v_opt * (max_speed / v_norm)).astype(np.float32)
 
-    for i in range(num_eval):
-        point, normal = planes[i]
-        if float(np.dot(normal, point - v)) > 0.0:
-            # Project v_pref orthogonally onto half-plane {v : (v - p_i).n_i >= 0} inside sphere max_speed
-            dot_p = float(np.dot(point - v_pref, normal))
-            proj = v_pref + dot_p * normal
-            p_norm = float(np.linalg.norm(proj))
-            if p_norm > max_speed and p_norm > 1e-8:
-                proj = proj * (max_speed / p_norm)
-
-            # Verify feasibility against earlier constraints 0..i-1 cleanly; nudge along feasible intersection if violated
-            feasible = True
-            for k in range(i):
-                pk, nk = planes[k]
-                if float(np.dot(nk, pk - proj)) > 1e-4:
-                    feasible = False
-                    break
-
-            if feasible:
-                v = proj
+    cur = v_opt.copy()
+    used_infeasible = False
+    for i, (pi, ni) in enumerate(planes):
+        if float(np.dot(ni, pi - cur)) > _ORCA_EPS:
+            ok, cand = _solve_2d_on_plane(planes, i, max_speed, v_opt, direction_opt=False)
+            if ok:
+                cur = cand
             else:
-                # Robust sequential projection over active violated planes (prevents deadlock when tightly constrained)
-                cand = v.copy()
-                for _ in range(3):
-                    for k in range(i + 1):
-                        pk, nk = planes[k]
-                        viol = float(np.dot(nk, pk - cand))
-                        if viol > 0.0:
-                            cand = cand + (viol + 1e-3) * nk
-                    c_norm = float(np.linalg.norm(cand))
-                    if c_norm > max_speed and c_norm > 1e-8:
-                        cand = cand * (max_speed / c_norm)
-                v = cand
+                used_infeasible = True
+                cur = _solve_infeasible_3d(planes, num_obs_planes, i, max_speed, cur)
+                break
 
-    v_norm = float(np.linalg.norm(v))
-    if v_norm > max_speed and v_norm > 1e-8:
-        v = v * (max_speed / v_norm)
-    return v.astype(np.float32)
+    hp_viols = 0
+    for pi, ni in planes:
+        if float(np.dot(ni, pi - cur)) > 1e-3:
+            hp_viols += 1
+    sp_viol = float(np.linalg.norm(cur)) > (max_speed + 1e-3)
+    return cur.astype(np.float32), used_infeasible, hp_viols, sp_viol
 
 
 class ORCANavigator:
@@ -83,7 +240,7 @@ class ORCANavigator:
         time_horizon: float = 3.0,
         time_horizon_obs: float = 2.0,
     ):
-        self.norm_obstacles = normalize_obstacles(obstacles)
+        self.obs_table: ObstacleTable = compile_obstacle_table(obstacles)
         self.d_safe = float(d_safe)
         self.obstacle_margin = float(obstacle_margin)
         self.sensing_radius = float(sensing_radius)
@@ -92,8 +249,13 @@ class ORCANavigator:
         self.time_horizon = max(delta_t, float(time_horizon))
         self.time_horizon_obs = max(delta_t, float(time_horizon_obs))
 
+        self.total_queries: int = 0
+        self.lp3_infeasible_count: int = 0
+        self.halfplane_violations: int = 0
+        self.speed_violations: int = 0
+
     def update_obstacles(self, obstacles: Sequence[Any]) -> None:
-        self.norm_obstacles = normalize_obstacles(obstacles)
+        self.obs_table = compile_obstacle_table(obstacles)
 
     def compute_velocity(
         self,
@@ -108,8 +270,8 @@ class ORCANavigator:
         planes: List[Tuple[np.ndarray, np.ndarray]] = []
         inv_tau_obs = 1.0 / self.time_horizon_obs
 
-        # 1. Static obstacle velocity-boundary half-planes within sensing radius
-        for obs in self.norm_obstacles:
+        # 1. Static obstacle boundary half-planes within sensing radius
+        for obs in self.obs_table.obstacles:
             d_surf, vec_to_surf = obstacle_surface_distance_and_vector_3d(
                 pos, obs, margin=self.obstacle_margin + 0.5
             )
@@ -117,25 +279,27 @@ class ORCANavigator:
                 continue
             v_norm = float(np.linalg.norm(vec_to_surf))
             n_out = (-vec_to_surf / v_norm).astype(np.float32) if v_norm > 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
-            # Linear boundary constraint: v . n_out >= -max(0, d_surf) / tau_obs (pushes outward if penetrating)
             min_normal_speed = -d_surf * inv_tau_obs if d_surf >= 0.0 else (-d_surf / self.delta_t)
             planes.append((n_out * float(min_normal_speed), n_out))
 
-        # 2. Pairwise 3D ORCA constraints against visible peer UAVs
+        num_obs_planes = len(planes)
+
+        # 2. Pairwise 3D ORCA constraints against visible peer UAVs (RVO2-3D VO_tau geometry)
         comb_radius = self.d_safe + 0.5
         inv_tau = 1.0 / self.time_horizon
+        pos_arr = np.asarray(pos, dtype=np.float32)
+        vel_arr = np.asarray(vel, dtype=np.float32)
+
         for pid, p_other in peer_positions.items():
             if pid == uav_id:
                 continue
-            rel_pos = np.asarray(p_other, dtype=np.float32) - np.asarray(pos, dtype=np.float32)
-            dist = float(np.linalg.norm(rel_pos))
-            if dist > self.sensing_radius:
+            rel_pos = np.asarray(p_other, dtype=np.float32) - pos_arr
+            dist_sq = float(np.dot(rel_pos, rel_pos))
+            if dist_sq > self.sensing_radius * self.sensing_radius:
                 continue
 
             v_other = np.asarray(peer_velocities.get(pid, np.zeros(3)), dtype=np.float32)
-            rel_vel = np.asarray(vel, dtype=np.float32) - v_other
-
-            dist_sq = float(np.dot(rel_pos, rel_pos))
+            rel_vel = vel_arr - v_other
             comb_r_sq = comb_radius * comb_radius
 
             if dist_sq > comb_r_sq:
@@ -143,61 +307,71 @@ class ORCANavigator:
                 w_len_sq = float(np.dot(w, w))
                 dot_wp = float(np.dot(w, rel_pos))
                 if dot_wp < 0.0 and (dot_wp * dot_wp) > comb_r_sq * w_len_sq:
-                    # Project onto cut-off sphere
-                    w_len = math.sqrt(max(1e-8, w_len_sq))
-                    unit_w = w / w_len
+                    w_len = math.sqrt(max(1e-10, w_len_sq))
+                    unit_w = (w / w_len).astype(np.float32)
                     normal = unit_w
                     u = (comb_radius * inv_tau - w_len) * unit_w
                 else:
-                    # Project onto velocity obstacle cone legs
-                    leg = math.sqrt(max(1e-8, dist_sq - comb_r_sq))
-                    # Closest direction perpendicular to rel_pos in plane spanned by rel_pos and w
-                    proj_perp = w - (dot_wp / max(1e-8, dist_sq)) * rel_pos
-                    perp_len = float(np.linalg.norm(proj_perp))
-                    if perp_len > 1e-6:
-                        perp_dir = proj_perp / perp_len
-                        # Tangent cone outward normal in (rel_pos, perp_dir) plane
-                        sin_a = comb_radius / math.sqrt(dist_sq)
-                        cos_a = leg / math.sqrt(dist_sq)
-                        dir_ray = (cos_a * (-rel_pos / math.sqrt(dist_sq))) + (sin_a * perp_dir)
-                        # Outward normal perpendicular to dir_ray
-                        normal = (sin_a * (-rel_pos / math.sqrt(dist_sq)) - cos_a * perp_dir).astype(np.float32)
-                        n_len = float(np.linalg.norm(normal))
-                        if n_len > 1e-6:
-                            normal = normal / n_len
-                        u = float(np.dot(normal, (-rel_vel))) * normal if float(np.dot(normal, rel_vel)) < 0 else np.zeros(3, dtype=np.float32)
+                    dist = math.sqrt(dist_sq)
+                    leg = math.sqrt(max(1e-10, dist_sq - comb_r_sq))
+                    u_r = rel_pos / dist
+                    q = np.cross(rel_pos, w)
+                    q_sq = float(np.dot(q, q))
+                    if q_sq > 1e-10:
+                        w_perp = w - float(np.dot(w, u_r)) * u_r
+                        perp_len = float(np.linalg.norm(w_perp))
+                        u_perp = (w_perp / perp_len) if perp_len > 1e-8 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
                     else:
-                        normal = (-rel_pos / max(1e-4, dist)).astype(np.float32)
-                        u = np.zeros(3, dtype=np.float32)
+                        # Exact head-on/tail symmetry breaking perpendicular to rel_pos
+                        if abs(float(u_r[2])) < 0.9:
+                            cand = np.cross(u_r, np.array([0.0, 0.0, 1.0], dtype=np.float32))
+                        else:
+                            cand = np.cross(u_r, np.array([0.0, 1.0, 0.0], dtype=np.float32))
+                        u_perp = cand / max(1e-8, float(np.linalg.norm(cand)))
+
+                    sin_a = comb_radius / dist
+                    cos_a = leg / dist
+                    cone_dir = (cos_a * u_r + sin_a * u_perp).astype(np.float32)
+                    normal = (-sin_a * u_r + cos_a * u_perp).astype(np.float32)
+                    n_len = float(np.linalg.norm(normal))
+                    if n_len > 1e-8:
+                        normal = (normal / n_len).astype(np.float32)
+                    u = (float(np.dot(rel_vel, cone_dir)) * cone_dir - rel_vel).astype(np.float32)
             else:
-                # Collision state: push apart cleanly within one step
                 inv_step = 1.0 / max(0.1, self.delta_t)
                 w = rel_vel - inv_step * rel_pos
                 w_len = float(np.linalg.norm(w))
                 if w_len > 1e-6:
                     normal = (w / w_len).astype(np.float32)
                 else:
-                    normal = (-rel_pos / max(1e-4, dist)).astype(np.float32) if dist > 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
-                u = (comb_radius * inv_step - w_len) * normal
+                    dist = math.sqrt(max(1e-8, dist_sq))
+                    normal = (-rel_pos / dist).astype(np.float32)
+                u = ((comb_radius * inv_step - w_len) * normal).astype(np.float32)
 
-            # Responsibility sharing: 1.0 if peer is already at goal & stationary, 0.5 otherwise
             other_stopped = bool(peer_arrived.get(pid, False)) if peer_arrived is not None else False
             share = 1.0 if other_stopped else 0.5
-            point = (np.asarray(vel, dtype=np.float32) + share * u).astype(np.float32)
+            point = (vel_arr + share * u).astype(np.float32)
             planes.append((point, normal))
 
+        self.total_queries += 1
+        v_pref_arr = np.asarray(v_pref, dtype=np.float32)
         if not planes:
-            v_out = np.asarray(v_pref, dtype=np.float32)
-            vn = float(np.linalg.norm(v_out))
+            vn = float(np.linalg.norm(v_pref_arr))
             if vn > self.v_max and vn > 1e-8:
-                v_out = v_out * (self.v_max / vn)
-            return v_out
+                return (v_pref_arr * (self.v_max / vn)).astype(np.float32)
+            return v_pref_arr
 
-        return _project_half_planes_3d(planes, len(planes), self.v_max, np.asarray(v_pref, dtype=np.float32))
+        v_sol, used_lp3, hp_viols, sp_viol = solve_orca_3d(planes, num_obs_planes, self.v_max, v_pref_arr)
+        if used_lp3:
+            self.lp3_infeasible_count += 1
+        self.halfplane_violations += hp_viols
+        if sp_viol:
+            self.speed_violations += 1
+        return v_sol
 
 
 class AStarORCABaseline(AStarBaseline):
-    """Strong Classical Cooperative Navigation Baseline: 3D A* + Pure Pursuit + ORCA."""
+    """Strong Classical Cooperative Navigation Baseline: 3D A* + Pure Pursuit + RVO2-3D ORCA."""
 
     def __init__(
         self,
