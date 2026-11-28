@@ -38,8 +38,8 @@ class ActorNetwork(nn.Module):
         self.enable_terminal_damping = enable_terminal_damping
 
         # Authoritative Two-Stream Decoupled Slices:
-        self.nav_indices = NAV_FEATURE_INDICES
-        self.nav_dim = NAV_DIM  # 18 dims: spatial kinematics, stations, peers, obstacles, tangent
+        self.nav_indices = list(NAV_FEATURE_INDICES) + (list(range(OBS_DIM, obs_dim)) if self.policy_variant == 'astar_residual' else [])
+        self.nav_dim = len(self.nav_indices)
         self.offload_indices = OFFLOAD_FEATURE_INDICES
         self.offload_dim = OFFLOAD_DIM  # 10 dims: coordinates, task attributes, channel rate, peers
 
@@ -138,7 +138,12 @@ class ActorNetwork(nn.Module):
         station_vec = obs[:, 6:9]
         dist = torch.norm(station_vec, dim=-1, keepdim=True) * 200.0
 
-        if self.policy_variant == "residual":
+        if self.policy_variant == "astar_residual":
+            # Pure learned correction; A* reference is applied by the environment wrapper.
+            move_mean = torch.tanh(learned_move) * (self.max_disp * 0.3)
+            move_std = torch.exp(torch.clamp(self.move_log_std, -1.5, 1.5))
+            return offload_logits, move_mean, move_std
+        elif self.policy_variant == "residual":
             # Variant B: Residual RL (Nominal APF + Learned Policy Correction)
             nominal_guidance = self.compute_nominal_apf_guidance(obs)
             if self.enable_terminal_damping:
