@@ -896,7 +896,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Multi-Model Trainer for Multi-UAV Edge Computing")
     parser.add_argument("--model", type=str, default="all", choices=["all", "mappo", "ippo", "maddpg", "cppo", "ablation"],
                         help="Model to train")
-    parser.add_argument("--variant", "--policy_variant", dest="variant", type=str, default="pure", choices=["pure", "residual"],
+    parser.add_argument("--variant", "--policy_variant", dest="variant", type=str, default="pure", choices=["pure", "residual", "astar_residual"],
                         help="Policy variant for navigation: pure (pure neural) or residual (APF nominal + learned delta)")
     parser.add_argument("--ablation", type=str, default=None, choices=["no_energy", "no_safety", "fixed_offload"],
                         help="Ablation variant for MAPPO")
@@ -911,6 +911,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 if __name__ == "__main__":
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.variant == "astar_residual" and args.model != "mappo":
+        parser.error("astar_residual requires --model mappo")
 
     if args.model == "all":
         train_all(num_episodes=args.episodes, seed=args.seed, device=args.device, policy_variant=args.variant, curriculum=args.curriculum, eval_freq=args.eval_freq, output_dir=args.output_dir)
