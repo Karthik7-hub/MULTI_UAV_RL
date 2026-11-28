@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 
+import simulator_server
 from evaluate import parse_args, run_benchmark
 from generate_publication_plots import generate_all
 from simulator_server import app
@@ -58,7 +59,9 @@ def test_complete_mec_and_offloading_removal():
             assert tok not in txt, f"Found residual MEC token '{tok}' in {rel}"
 
 
-def test_flask_simulator_4uav_diagnostic_and_checkpoint_strictness():
+def test_flask_simulator_4uav_diagnostic_and_checkpoint_strictness(tmp_path, monkeypatch):
+    # Isolate discovery root so test does not depend on local workspace artifacts in results/nav_only/
+    monkeypatch.setattr(simulator_server.engine, "checkpoint_root", str(tmp_path / "empty_ckpts"))
     client = app.test_client()
     r_index = client.get("/")
     assert r_index.status_code == 200
