@@ -180,7 +180,11 @@ def train_mappo(
         }
     )
 
-    env = MultiUAVEnv(cfg)
+    if policy_variant == 'astar_residual':
+        from env.astar_guided_env import AStarGuidedEnv
+        env = AStarGuidedEnv(cfg)
+    else:
+        env = MultiUAVEnv(cfg)
 
     agent = MAPPOAgent(
         obs_dim=env.obs_dim,
