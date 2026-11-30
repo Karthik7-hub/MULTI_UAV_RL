@@ -28,12 +28,19 @@ def api_presets():
             "name": name,
             "description": f"{name.title()} ({len(obs_list)} obstacles)",
             "num_obstacles": len(obs_list),
+            "obstacles": obs_list,
         }
     return jsonify({
         "presets": presets_info,
         "planners": PLANNER_LABELS,
         "checkpoints": discover_nav_checkpoints(),
+        "model_status": engine.get_model_status(),
     })
+
+
+@app.route("/api/model_status", methods=["GET"])
+def api_model_status():
+    return jsonify(engine.get_model_status())
 
 
 @app.route("/api/world", methods=["GET"])
@@ -41,6 +48,18 @@ def api_world():
     preset = request.args.get("preset", "benchmark")
     diag = request.args.get("diagnostic_single_uav", "false").lower() == "true"
     return jsonify(engine.get_world_state(preset=preset, diagnostic_single_uav=diag))
+
+
+@app.route("/api/random_endpoints", methods=["GET", "POST"])
+def api_random_endpoints():
+    payload = request.get_json(force=True, silent=True) or {}
+    if request.args.get("preset"):
+        payload.setdefault("preset", request.args.get("preset"))
+    if request.args.get("diagnostic_single_uav"):
+        payload.setdefault("diagnostic_single_uav", request.args.get("diagnostic_single_uav", "false").lower() == "true")
+    result = engine.generate_random_endpoints(payload)
+    http_code = 200 if not result.get("error") else 400
+    return jsonify(result), http_code
 
 
 @app.route("/api/plan", methods=["POST"])
@@ -54,35 +73,7 @@ def api_plan():
 @app.route("/api/compare", methods=["POST"])
 def api_compare():
     payload = request.get_json(force=True, silent=True) or {}
-    planners = payload.get("planners") or ["hpa", "astar", "rrt_star", "sapf"]
-    comparisons = []
-    for p_id in planners:
-        sub_payload = dict(payload)
-        sub_payload["planner"] = p_id
-        res = engine.simulate_mission(sub_payload)
-        comparisons.append({
-            "planner": p_id,
-            "label": PLANNER_LABELS.get(p_id, p_id),
-            "status": res["status"],
-            "error": res.get("error"),
-            "fleet": res["fleet"],
-            "uavs": [
-                {
-                    "id": u["id"],
-                    "planned_path_length": u["planned_path_length"],
-                    "executed_path_length": u["executed_path_length"],
-                    "planning_time_ms": u["planning_time_ms"],
-                    "abstract_expansions": u["abstract_expansions"],
-                    "fine_expansions": u["fine_expansions"],
-                    "used_fallback": u["used_fallback"],
-                    "arrived": u["arrived"],
-                    "energy_j": u["energy_j"],
-                    "min_clearance": u["min_clearance"],
-                }
-                for u in res.get("uavs", [])
-            ],
-        })
-    return jsonify({"comparisons": comparisons})
+    return jsonify(engine.compare_flights(payload))
 
 
 def run_server(host: str = "127.0.0.1", port: int = 5000, debug: bool = False) -> None:

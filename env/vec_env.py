@@ -18,7 +18,6 @@ import numpy as np
 from config import MasterConfig
 from env.astar_guided_env import AStarGuidedEnv
 from env.multi_uav_env import MultiUAVEnv
-from models.apf import SAPFNavigator
 
 
 def _build_single_env(
@@ -46,7 +45,7 @@ def _build_single_env(
 def _compose_residual_apf_arr(
     env: MultiUAVEnv,
     raw_arr: np.ndarray,
-    apf_nav: Optional[SAPFNavigator],
+    apf_nav: Optional[Any],
     residual_weight: float,
 ) -> Dict[int, np.ndarray]:
     if apf_nav is None:
@@ -81,17 +80,19 @@ class _EnvRunnerState:
         curriculum_ratio: float,
         lightweight_telemetry: bool = True,
         build_state: bool = True,
+        ep_offset: int = 0,
     ):
         self.env_idx = int(env_idx)
         self.num_envs = int(num_envs)
         self.policy_variant = str(policy_variant).lower()
         self.env = _build_single_env(cfg, self.policy_variant, lightweight_telemetry=lightweight_telemetry, build_state=build_state)
-        self.apf_nav = (
-            SAPFNavigator(self.env.active_obstacles, d_safe=cfg.physics.d_safe, v_max=cfg.physics.v_max)
-            if self.policy_variant == "residual"
-            else None
-        )
+        if self.policy_variant == "residual":
+            from models.apf import SAPFNavigator
+            self.apf_nav = SAPFNavigator(self.env.active_obstacles, d_safe=cfg.physics.d_safe, v_max=cfg.physics.v_max)
+        else:
+            self.apf_nav = None
         self.base_seed = int(base_seed)
+        self.ep_offset = int(ep_offset)
         self.ep_seq = 0
         self.stage_num = int(stage_num)
         self.modes = list(modes)
@@ -132,7 +133,7 @@ class _EnvRunnerState:
 
     def reset_next(self) -> Tuple[np.ndarray, np.ndarray]:
         self.ep_seq += 1
-        ep_global_idx = (self.ep_seq - 1) * self.num_envs + self.env_idx + 1
+        ep_global_idx = self.ep_offset + (self.ep_seq - 1) * self.num_envs + self.env_idx + 1
         mode = self.modes[(ep_global_idx - 1) % len(self.modes)]
         seed = self.base_seed + ep_global_idx * 13
         obs_d, state = self.env.reset(seed=seed, scenario_mode=mode, curriculum_ratio=self.curriculum_ratio)
@@ -224,7 +225,7 @@ class _EnvRunnerState:
         return next_obs, np.asarray(nstate, dtype=np.float32), float(rew), False, False, indiv_arr, mask_arr, None, None, None
 
 
-def _vec_worker_main(conn: Any, env_idx: int, num_envs: int, cfg: MasterConfig, policy_variant: str, base_seed: int, stage_num: int, modes: Sequence[str], curriculum_ratio: float, build_state: bool) -> None:
+def _vec_worker_main(conn: Any, env_idx: int, num_envs: int, cfg: MasterConfig, policy_variant: str, base_seed: int, stage_num: int, modes: Sequence[str], curriculum_ratio: float, build_state: bool, ep_offset: int = 0) -> None:
     """Persistent Windows spawn worker main loop."""
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
@@ -245,6 +246,7 @@ def _vec_worker_main(conn: Any, env_idx: int, num_envs: int, cfg: MasterConfig, 
         curriculum_ratio=curriculum_ratio,
         lightweight_telemetry=True,
         build_state=build_state,
+        ep_offset=ep_offset,
     )
     try:
         while True:
@@ -279,6 +281,7 @@ class SyncVectorNavEnv:
         modes: Sequence[str] = ("obstacle_free",),
         curriculum_ratio: float = 1.0,
         build_state: bool = True,
+        ep_offset: int = 0,
     ):
         self.num_envs = int(num_envs)
         self.build_state = bool(build_state)
@@ -294,6 +297,7 @@ class SyncVectorNavEnv:
                 curriculum_ratio=curriculum_ratio,
                 lightweight_telemetry=True,
                 build_state=build_state,
+                ep_offset=ep_offset,
             )
             for i in range(self.num_envs)
         ]
@@ -360,6 +364,7 @@ class SubprocVectorNavEnv:
         modes: Sequence[str] = ("obstacle_free",),
         curriculum_ratio: float = 1.0,
         build_state: bool = True,
+        ep_offset: int = 0,
     ):
         self.num_envs = int(num_envs)
         self.build_state = bool(build_state)
@@ -379,7 +384,7 @@ class SubprocVectorNavEnv:
             parent_c, child_c = ctx.Pipe()
             proc = ctx.Process(
                 target=_vec_worker_main,
-                args=(child_c, i, self.num_envs, cfg, policy_variant, base_seed, stage_num, list(modes), curriculum_ratio, build_state),
+                args=(child_c, i, self.num_envs, cfg, policy_variant, base_seed, stage_num, list(modes), curriculum_ratio, build_state, ep_offset),
                 daemon=True,
             )
             proc.start()
@@ -464,6 +469,7 @@ def make_vec_env(
     modes: Sequence[str] = ("obstacle_free",),
     curriculum_ratio: float = 1.0,
     build_state: bool = True,
+    ep_offset: int = 0,
 ):
     """Creates either SyncVectorNavEnv or SubprocVectorNavEnv cleanly."""
     mode = str(backend).lower().strip()
@@ -478,11 +484,13 @@ def make_vec_env(
             cfg=cfg, policy_variant=policy_variant, num_envs=n,
             base_seed=base_seed, stage_num=stage_num, modes=modes,
             curriculum_ratio=curriculum_ratio, build_state=build_state,
+            ep_offset=ep_offset,
         )
     if mode == "subproc":
         return SubprocVectorNavEnv(
             cfg=cfg, policy_variant=policy_variant, num_envs=n,
             base_seed=base_seed, stage_num=stage_num, modes=modes,
             curriculum_ratio=curriculum_ratio, build_state=build_state,
+            ep_offset=ep_offset,
         )
     raise ValueError(f"Unknown vec_backend={backend!r}. Expected 'auto', 'sync', or 'subproc'.")

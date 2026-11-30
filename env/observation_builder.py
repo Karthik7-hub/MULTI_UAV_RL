@@ -41,9 +41,9 @@ class NavigationObservationSpec:
     max_sensed_obstacles: int = 3
     sensing_radius: float = 25.0
     bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0)
-    v_max: float = 15.0
-    delta_t: float = 1.0
-    d_safe: float = 8.0
+    v_max: float = 5.0
+    delta_t: float = 0.5
+    d_safe: float = 5.0
     coarse_map_shape: Tuple[int, int, int] = (4, 4, 2)
     schema_version: str = NAV_SCHEMA_VERSION
 
@@ -678,7 +678,7 @@ def build_navigation_global_state(
         ptr = risk_ptr
 
     if coarse_map_vec is None:
-        coarse_map_vec = compute_coarse_obstacle_grid(obstacles, spec.bounds, spec.coarse_map_shape)
+        coarse_map_vec = compute_coarse_obstacle_grid(obstacles, spec.bounds, spec.coarse_map_shape, margin=2.0)
     cm_len = spec.map_encoding_dim
     out[ptr : ptr + cm_len] = coarse_map_vec
     return out

@@ -224,18 +224,38 @@ class MultiUAVEnv(gym.Env):
     def _select_obstacles_for_mode(self, scenario_mode: str, obstacles_override: Optional[List[Any]]) -> List[Any]:
         if obstacles_override is not None:
             return [dict(o) if isinstance(o, dict) else tuple(o) for o in obstacles_override]
-        if scenario_mode == "obstacle_free":
+        mode = str(scenario_mode).lower().strip()
+        if mode == "obstacle_free":
             return []
-        if scenario_mode == "single_obstacle":
+        if mode == "single_obstacle":
             return list(ENV_PRESETS["single_obstacle"])
-        if scenario_mode == "sparse":
+        if mode == "sparse":
             return list(ENV_PRESETS["benchmark"])
-        if scenario_mode in ("eight_obstacles", "moderate"):
+        if mode in ("eight_obstacles", "moderate"):
             return list(ENV_PRESETS["eight_obstacles"])
-        if scenario_mode == "dense":
+        if mode == "dense":
             return list(ENV_PRESETS["metropolis"])
-        if scenario_mode == "unseen":
-            return self._generate_unseen_obstacles(self.bounds, self.rng, num_obstacles=10)
+        if mode == "chokepoint":
+            return list(ENV_PRESETS["chokepoint"])
+        if mode == "canyon":
+            return list(ENV_PRESETS["canyon"])
+        if mode == "spheres":
+            return list(ENV_PRESETS["spheres"])
+        if mode == "random_clutter":
+            return self._generate_unseen_obstacles(self.bounds, self.rng, num_obstacles=8)
+        if mode == "heldout_archipelago":
+            return [dict(o) for o in ENV_PRESETS["heldout_archipelago"]]
+        if mode == "heldout_gauntlet":
+            return [dict(o) for o in ENV_PRESETS["heldout_gauntlet"]]
+        if mode in ("unseen", "heldout"):
+            # Held-out test topologies strictly separate from training presets/stages
+            ho_rng = np.random.RandomState(int(self.last_seed) + 700003)
+            choice = int(ho_rng.randint(0, 3))
+            if choice == 0:
+                return [dict(o) for o in ENV_PRESETS["heldout_archipelago"]]
+            if choice == 1:
+                return [dict(o) for o in ENV_PRESETS["heldout_gauntlet"]]
+            return self._generate_unseen_obstacles(self.bounds, ho_rng, num_obstacles=10)
         return list(self.cfg.airspace.obstacles)
 
     def _reset_world(
@@ -297,7 +317,7 @@ class MultiUAVEnv(gym.Env):
                 for j in range(4):
                     raw_starts[j] = np.array(pairs[j][0], dtype=np.float32)
                     raw_goals[j] = np.array(pairs[j][1], dtype=np.float32)
-        elif scenario_mode in ("nav_general", "cluttered", "unseen", "sparse", "eight_obstacles", "moderate", "dense", "obstacle_free"):
+        elif scenario_mode in ("nav_general", "cluttered", "unseen", "heldout", "heldout_archipelago", "heldout_gauntlet", "random_clutter", "sparse", "eight_obstacles", "moderate", "dense", "chokepoint", "canyon", "spheres", "obstacle_free"):
             for j in range(self.num_uavs):
                 raw_starts[j] = np.array([
                     float(self.rng.uniform(x0 + 25.0, x1 - 25.0)),
@@ -312,45 +332,58 @@ class MultiUAVEnv(gym.Env):
         elif scenario_mode == "crossing" and self.num_uavs == 4:
             pad_x = 0.22 * (x1 - x0)
             pad_y = 0.22 * (y1 - y0)
-            z_alt = float(np.clip(cz, z0 + 15.0, z1 - 15.0))
-            starts_list = [[x0 + pad_x, y0 + pad_y, z_alt], [x1 - pad_x, y0 + pad_y, z_alt], [x1 - pad_x, y1 - pad_y, z_alt], [x0 + pad_x, y1 - pad_y, z_alt]]
-            goals_list = [[x1 - pad_x, y1 - pad_y, z_alt], [x0 + pad_x, y1 - pad_y, z_alt], [x0 + pad_x, y0 + pad_y, z_alt], [x1 - pad_x, y0 + pad_y, z_alt]]
+            z_alt = float(np.clip(cz + float(self.rng.uniform(-10.0, 10.0)), z0 + 15.0, z1 - 15.0))
+            rot = float(self.rng.uniform(-0.35, 0.35))
+            base_s = [[x0 + pad_x, y0 + pad_y], [x1 - pad_x, y0 + pad_y], [x1 - pad_x, y1 - pad_y], [x0 + pad_x, y1 - pad_y]]
+            base_g = [[x1 - pad_x, y1 - pad_y], [x0 + pad_x, y1 - pad_y], [x0 + pad_x, y0 + pad_y], [x1 - pad_x, y0 + pad_y]]
+            cr, sr = math.cos(rot), math.sin(rot)
             for j in range(4):
-                raw_starts[j] = np.array(starts_list[j], dtype=np.float32)
-                raw_goals[j] = np.array(goals_list[j], dtype=np.float32)
+                sx, sy = base_s[j][0] - cx, base_s[j][1] - cy
+                gx, gy = base_g[j][0] - cx, base_g[j][1] - cy
+                dz_j = float(self.rng.uniform(-4.0, 4.0))
+                raw_starts[j] = np.array([cx + cr * sx - sr * sy, cy + sr * sx + cr * sy, np.clip(z_alt + dz_j, z0 + 15.0, z1 - 15.0)], dtype=np.float32)
+                raw_goals[j] = np.array([cx + cr * gx - sr * gy, cy + sr * gx + cr * gy, np.clip(z_alt - dz_j, z0 + 15.0, z1 - 15.0)], dtype=np.float32)
         elif scenario_mode == "corridor" and self.num_uavs == 4:
-            z_alt = float(np.clip(cz, z0 + 15.0, z1 - 15.0))
+            z_alt = float(np.clip(cz + float(self.rng.uniform(-10.0, 10.0)), z0 + 15.0, z1 - 15.0))
+            dy_shift = float(self.rng.uniform(-12.0, 12.0))
+            flip = -1.0 if self.rng.rand() < 0.5 else 1.0
             y_offsets = [-18.0, -6.0, 6.0, 18.0]
             for j in range(4):
-                raw_starts[j] = np.array([x0 + 28.0, cy + y_offsets[j], z_alt], dtype=np.float32)
-                raw_goals[j] = np.array([x1 - 28.0, cy + y_offsets[j], z_alt], dtype=np.float32)
+                sx = (x0 + 28.0) if flip > 0 else (x1 - 28.0)
+                gx = (x1 - 28.0) if flip > 0 else (x0 + 28.0)
+                raw_starts[j] = np.array([sx, cy + dy_shift + y_offsets[j], z_alt], dtype=np.float32)
+                raw_goals[j] = np.array([gx, cy + dy_shift + y_offsets[j], z_alt], dtype=np.float32)
         elif scenario_mode == "opposing" and self.num_uavs == 4:
-            z_alt = float(np.clip(cz, z0 + 15.0, z1 - 15.0))
-            raw_starts = {
-                0: np.array([x0 + 28.0, cy - 10.0, z_alt], dtype=np.float32),
-                1: np.array([x1 - 28.0, cy - 10.0, z_alt], dtype=np.float32),
-                2: np.array([x0 + 28.0, cy + 10.0, z_alt], dtype=np.float32),
-                3: np.array([x1 - 28.0, cy + 10.0, z_alt], dtype=np.float32),
-            }
-            raw_goals = {
-                0: np.array([x1 - 28.0, cy - 10.0, z_alt], dtype=np.float32),
-                1: np.array([x0 + 28.0, cy - 10.0, z_alt], dtype=np.float32),
-                2: np.array([x1 - 28.0, cy + 10.0, z_alt], dtype=np.float32),
-                3: np.array([x0 + 28.0, cy + 10.0, z_alt], dtype=np.float32),
-            }
+            z_alt = float(np.clip(cz + float(self.rng.uniform(-10.0, 10.0)), z0 + 15.0, z1 - 15.0))
+            lat = float(self.rng.uniform(8.0, 16.0))
+            swap_axes = bool(self.rng.rand() < 0.5)
+            raw_pairs = [
+                ([x0 + 28.0, cy - lat, z_alt], [x1 - 28.0, cy - lat, z_alt]),
+                ([x1 - 28.0, cy - lat, z_alt], [x0 + 28.0, cy - lat, z_alt]),
+                ([x0 + 28.0, cy + lat, z_alt], [x1 - 28.0, cy + lat, z_alt]),
+                ([x1 - 28.0, cy + lat, z_alt], [x0 + 28.0, cy + lat, z_alt]),
+            ]
+            for j, (s_xy, g_xy) in enumerate(raw_pairs):
+                if swap_axes:
+                    s_xy = [cx + (s_xy[1] - cy), cy + (s_xy[0] - cx), s_xy[2]]
+                    g_xy = [cx + (g_xy[1] - cy), cy + (g_xy[0] - cx), g_xy[2]]
+                raw_starts[j] = np.array(s_xy, dtype=np.float32)
+                raw_goals[j] = np.array(g_xy, dtype=np.float32)
         elif scenario_mode == "bottleneck" and self.num_uavs == 4:
-            z_alt = float(np.clip(cz, z0 + 15.0, z1 - 15.0))
+            z_alt = float(np.clip(cz + float(self.rng.uniform(-10.0, 10.0)), z0 + 15.0, z1 - 15.0))
+            spread = float(self.rng.uniform(22.0, 34.0))
+            exit_spread = float(self.rng.uniform(8.0, 14.0))
             raw_starts = {
-                0: np.array([x0 + 30.0, cy - 30.0, z_alt], dtype=np.float32),
-                1: np.array([x0 + 30.0, cy + 30.0, z_alt], dtype=np.float32),
-                2: np.array([x1 - 30.0, cy - 30.0, z_alt], dtype=np.float32),
-                3: np.array([x1 - 30.0, cy + 30.0, z_alt], dtype=np.float32),
+                0: np.array([x0 + 30.0, cy - spread, z_alt], dtype=np.float32),
+                1: np.array([x0 + 30.0, cy + spread, z_alt], dtype=np.float32),
+                2: np.array([x1 - 30.0, cy - spread, z_alt], dtype=np.float32),
+                3: np.array([x1 - 30.0, cy + spread, z_alt], dtype=np.float32),
             }
             raw_goals = {
-                0: np.array([x1 - 30.0, cy + 10.0, z_alt], dtype=np.float32),
-                1: np.array([x1 - 30.0, cy - 10.0, z_alt], dtype=np.float32),
-                2: np.array([x0 + 30.0, cy + 10.0, z_alt], dtype=np.float32),
-                3: np.array([x0 + 30.0, cy - 10.0, z_alt], dtype=np.float32),
+                0: np.array([x1 - 30.0, cy + exit_spread, z_alt], dtype=np.float32),
+                1: np.array([x1 - 30.0, cy - exit_spread, z_alt], dtype=np.float32),
+                2: np.array([x0 + 30.0, cy + exit_spread, z_alt], dtype=np.float32),
+                3: np.array([x0 + 30.0, cy - exit_spread, z_alt], dtype=np.float32),
             }
         else:
             rot = float(self.rng.uniform(0.0, 2.0 * np.pi)) if scenario_mode == "randomized" else 0.0
@@ -376,6 +409,17 @@ class MultiUAVEnv(gym.Env):
                     cy + station_radius * np.sin(angle),
                     cz,
                 ], dtype=np.float32)
+
+        # Apply curriculum_ratio difficulty modulation when auto-generating missions
+        c_ratio = float(np.clip(curriculum_ratio, 0.05, 1.0))
+        if start_positions is None and goal_positions is None and c_ratio < 0.999:
+            eff_scale = 0.30 + 0.70 * c_ratio
+            for j in range(self.num_uavs):
+                delta_sg = raw_goals[j] - raw_starts[j]
+                chord = float(np.linalg.norm(delta_sg))
+                if chord > 30.0:
+                    target_chord = max(30.0, chord * eff_scale)
+                    raw_goals[j] = (raw_starts[j] + (delta_sg / chord) * target_chord).astype(np.float32)
 
         accepted_starts: List[np.ndarray] = []
         accepted_goals: List[np.ndarray] = []
@@ -606,7 +650,9 @@ class MultiUAVEnv(gym.Env):
             else:
                 self.service_energy[j] += uav_e
 
-            if curr_d <= p_cfg.reach_tolerance:
+            hold_tol = max(float(p_cfg.reach_tolerance), float(getattr(p_cfg, "deadband_radius", p_cfg.reach_tolerance)))
+            entry_tol = float(hold_tol) if self.first_arrival_steps[j] is not None else float(p_cfg.reach_tolerance)
+            if curr_d <= entry_tol:
                 if self.first_arrival_steps[j] is None:
                     self.first_arrival_steps[j] = self.current_step
                     self.arrival_times[j] = float(self.current_step * dt)
@@ -628,17 +674,11 @@ class MultiUAVEnv(gym.Env):
         self._refresh_obs_scans()
 
         if safety_stats["actual_collisions"] > 0:
+            # Synchronize collided_uavs with continuous swept collision detection (never endpoint-only)
+            coll_map = safety_stats.get("collided_uav_ids", {})
             for j in range(self.num_uavs):
-                if self._last_obs_scans[j][0] < 0.0:
+                if coll_map.get(j, False):
                     self.collided_uavs[j] = True
-                px_j, py_j, pz_j = float(self.positions[j][0]), float(self.positions[j][1]), float(self.positions[j][2])
-                for k in range(j + 1, self.num_uavs):
-                    dx = px_j - float(self.positions[k][0])
-                    dy = py_j - float(self.positions[k][1])
-                    dz = pz_j - float(self.positions[k][2])
-                    if (dx * dx + dy * dy + dz * dz) < (p_cfg.d_safe - 1e-3) ** 2:
-                        self.collided_uavs[j] = True
-                        self.collided_uavs[k] = True
 
         # 4. Navigation-only reward ('minimal' first-principles or 'shaped')
         individual_rewards: Dict[int, float] = {}
@@ -740,20 +780,52 @@ class MultiUAVEnv(gym.Env):
         team_reward = float(r_fleet + r_obs_col + r_peer_col + r_interv)
         reward = float(sum(individual_rewards.values()) + team_reward)
 
-        sharing = str(getattr(r_cfg, "reward_sharing", "hybrid")).lower()
+        sharing = str(getattr(r_cfg, "reward_sharing", "matched_team")).lower().strip()
+        active_ids = [j for j in range(self.num_uavs) if not (is_stopped_mask[j] and p_cfg.stop_on_arrival)]
         if sharing in ("matched_team", "team"):
-            # Identical matched-reward setting for fair CTDE vs DTDE comparison:
-            # every active UAV optimizes the exact team objective share (sum == reward).
-            active_ids = [j for j in range(self.num_uavs) if not (is_stopped_mask[j] and p_cfg.stop_on_arrival)]
-            denom = max(1, len(active_ids))
-            shared_val = reward / float(denom)
+            # Matched-objective cooperative reward: every active agent optimizes the exact
+            # unscaled fleet objective sum_t gamma^t R_t (eliminates 1/len(active_ids) scaling drift).
             for j in range(self.num_uavs):
-                individual_rewards[j] = shared_val if j in active_ids else 0.0
+                individual_rewards[j] = float(reward) if j in active_ids else 0.0
         else:
-            team_per_uav = team_reward / max(1, self.num_uavs)
-            for j in range(self.num_uavs):
-                if not (is_stopped_mask[j] and p_cfg.stop_on_arrival):
-                    individual_rewards[j] += team_per_uav
+            # Conserved individual credit assignment: distribute obstacle collisions, peer collisions,
+            # safety interventions, and fleet arrival strictly across active UAVs so 100% of team_reward
+            # is preserved (sum(individual_rewards) == reward) even when some UAVs have already arrived.
+            if active_ids and abs(team_reward) > 0.0:
+                per_obs_cols = safety_stats.get("per_uav_obstacle_collisions", {})
+                active_obs_sum = sum(float(per_obs_cols.get(j, 0)) for j in active_ids)
+                if active_obs_sum > 0.0 and abs(r_obs_col) > 0.0:
+                    for j in active_ids:
+                        w = float(per_obs_cols.get(j, 0)) / active_obs_sum
+                        individual_rewards[j] += r_obs_col * w
+                elif abs(r_obs_col) > 0.0:
+                    share = r_obs_col / float(len(active_ids))
+                    for j in active_ids:
+                        individual_rewards[j] += share
+
+                per_peer_cols = safety_stats.get("per_uav_peer_collisions", {})
+                active_peer_sum = sum(float(per_peer_cols.get(j, 0)) for j in active_ids)
+                if active_peer_sum > 0.0 and abs(r_peer_col) > 0.0:
+                    for j in active_ids:
+                        w = float(per_peer_cols.get(j, 0)) / active_peer_sum
+                        individual_rewards[j] += r_peer_col * w
+                elif abs(r_peer_col) > 0.0:
+                    share = r_peer_col / float(len(active_ids))
+                    for j in active_ids:
+                        individual_rewards[j] += share
+
+                per_uav_iv = safety_stats.get("per_uav_interventions", {})
+                active_iv_ids = [j for j in active_ids if per_uav_iv.get(j, False)]
+                if abs(r_interv) > 0.0:
+                    targets = active_iv_ids if active_iv_ids else active_ids
+                    iv_share = r_interv / float(len(targets))
+                    for j in targets:
+                        individual_rewards[j] += iv_share
+
+                if abs(r_fleet) > 0.0:
+                    fl_share = r_fleet / float(len(active_ids))
+                    for j in active_ids:
+                        individual_rewards[j] += fl_share
 
         self._prev_d_stations = curr_dists
 
@@ -789,6 +861,7 @@ class MultiUAVEnv(gym.Env):
             "fleet_energy_to_goal": float(sum(self.energy_to_goal.values())),
             "fleet_path_length_to_goal": float(sum(self.path_length_to_goal.values())),
             "safety_interventions": interventions,
+            "per_uav_interventions": dict(safety_stats.get("per_uav_interventions", {})),
             "proposed_collisions": safety_stats["proposed_collisions"],
             "proposed_obstacle_collisions": safety_stats["proposed_obstacle_collisions"],
             "proposed_peer_collisions": safety_stats["proposed_peer_collisions"],
@@ -844,9 +917,53 @@ class MultiUAVEnv(gym.Env):
         state = self._get_global_state() if self.build_state else np.zeros(self.state_dim, dtype=np.float32)
         return self._get_observations(), state, reward, done, info
 
+    def validate_scenario_feasibility(self, grid_res: float = 5.0) -> Tuple[bool, str, float]:
+        """Validates path existence and physical mission-duration budget for all active UAVs."""
+        from models.astar import AStar3DPlanner
+
+        p_cfg = self.cfg.physics
+        spawn_margin = (p_cfg.d_safe / 2.0) + p_cfg.obstacle_margin
+        for j in range(self.num_uavs):
+            if not is_point_valid_3d(self.positions[j], self._obs_table, bounds=self.bounds, margin=spawn_margin):
+                return False, f"UAV {j} start position invalid", 0.0
+            if not is_point_valid_3d(self.stations[j], self._obs_table, bounds=self.bounds, margin=spawn_margin):
+                return False, f"UAV {j} goal position invalid", 0.0
+            for k in range(j + 1, self.num_uavs):
+                if float(np.linalg.norm(self.positions[j] - self.positions[k])) < p_cfg.d_safe:
+                    return False, f"UAV {j}-{k} starts violate d_safe", 0.0
+                if float(np.linalg.norm(self.stations[j] - self.stations[k])) < p_cfg.d_safe:
+                    return False, f"UAV {j}-{k} goals violate d_safe", 0.0
+
+        planner = AStar3DPlanner(
+            obstacles=self.active_obstacles,
+            bounds=self.bounds,
+            grid_res=float(grid_res),
+            d_safe=float(p_cfg.d_safe),
+            obstacle_margin=float(p_cfg.obstacle_margin),
+        )
+        max_req_time_s = 0.0
+        avail_time_s = float(self.episode_length * p_cfg.delta_t)
+        ramp_s = float(p_cfg.v_max / max(1e-6, p_cfg.a_max))
+        for j in range(self.num_uavs):
+            path = planner.plan_path(self.positions[j], self.stations[j])
+            if path is None or len(path) < 2:
+                return False, f"No collision-free 3D path found for UAV {j}", 0.0
+            plen = float(sum(np.linalg.norm(b - a) for a, b in zip(path, path[1:])))
+            req_t = (plen / max(1e-6, p_cfg.v_max)) + 2.0 * ramp_s
+            if req_t > max_req_time_s:
+                max_req_time_s = req_t
+
+        if max_req_time_s > 0.90 * avail_time_s:
+            return False, f"Insufficient time budget: req={max_req_time_s:.1f}s > 0.9*{avail_time_s:.1f}s", max_req_time_s
+        return True, "FEASIBLE", max_req_time_s
+
     def _get_observations(self) -> Dict[int, np.ndarray]:
         rem_time = max(0.0, float(self.episode_length - self.current_step)) / max(1.0, float(self.episode_length))
-        peer_alive = {j: not self.collided_uavs.get(j, False) for j in range(self.num_uavs)}
+        # Physically active UAVs under terminate_on_collision=False must remain visible to peers!
+        if self.cfg.physics.terminate_on_collision:
+            peer_alive = {j: not self.collided_uavs.get(j, False) for j in range(self.num_uavs)}
+        else:
+            peer_alive = {j: True for j in range(self.num_uavs)}
         scans = self._last_obs_scans
         return {
             j: build_navigation_uav_obs(

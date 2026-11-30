@@ -1,3 +1,6 @@
+> [!WARNING]
+> **ARCHIVAL / SUPERSEDED DOCUMENT NOTICE:** This document describes an earlier MEC/offloading or pre-fix version of the codebase and contains unverified or obsolete parameters (e.g., MEC task offloading, 15 m/s speeds, legacy flat observations, or stale empirical claims). The active codebase on eature/multi-uav-navigation-only is **strictly navigation-only** (5.0 m/s, dt = 0.5 s). Refer to docs/NAVIGATION_AUDIT_AND_ARCHITECTURE.md and docs/TARGETED_REGRESSION_FIX_REPORT.md for current documentation.
+
 # Mathematical Model: Implemented Equations and Formulations
 
 This document provides a rigorous, comprehensive reference of every mathematical equation actually implemented in the `research_v2` codebase. Every formula is accompanied by variable definitions, physical units, algorithmic context, and its downstream role in the simulation.

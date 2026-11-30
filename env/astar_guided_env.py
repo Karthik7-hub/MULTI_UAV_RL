@@ -181,12 +181,14 @@ class AStarGuidedEnv(MultiUAVEnv):
             region_route, abstract_path, portals_used = [], [], []
             explored = []
 
+        used_tight_margin = False
         if waypoints is None:
             tight_planner = self._build_planner(d_safe_override=0.0, margin_override=self.cfg.physics.obstacle_margin)
             waypoints, _, explored_fb = tight_planner.plan_path_with_details(start, goal)
             abs_exp += int(getattr(tight_planner, "abstract_expansions", 0))
             fine_exp += int(getattr(tight_planner, "fine_expansions", getattr(tight_planner, "last_expansions", 0)))
-            used_fallback = used_fallback or bool(getattr(tight_planner, "used_fallback", False))
+            used_tight_margin = bool(waypoints is not None)
+            used_fallback = bool(used_fallback or used_tight_margin or getattr(tight_planner, "used_fallback", False))
             if waypoints is not None and not self.lightweight_telemetry:
                 region_route = list(getattr(tight_planner, "region_route", []))
                 abstract_path = [np.copy(p) for p in getattr(tight_planner, "abstract_path", [])]
@@ -208,6 +210,7 @@ class AStarGuidedEnv(MultiUAVEnv):
             "abstract_expansions": abs_exp,
             "fine_expansions": fine_exp,
             "used_fallback": used_fallback,
+            "used_tight_margin": used_tight_margin,
             "region_route": region_route,
             "abstract_path": abstract_path,
             "portals_used": portals_used,
@@ -232,6 +235,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         self.abstract_expansions: Dict[int, int] = {}
         self.fine_expansions: Dict[int, int] = {}
         self.planning_fallbacks: Dict[int, bool] = {}
+        self.planning_tight_margin_fallbacks: Dict[int, bool] = {}
         self.region_routes: Dict[int, List[Tuple[int, int, int]]] = {}
         self.abstract_paths: Dict[int, List[np.ndarray]] = {}
         self.portals_used: Dict[int, List[np.ndarray]] = {}
@@ -255,6 +259,7 @@ class AStarGuidedEnv(MultiUAVEnv):
             self.abstract_expansions[j] = res["abstract_expansions"]
             self.fine_expansions[j] = res["fine_expansions"]
             self.planning_fallbacks[j] = res["used_fallback"]
+            self.planning_tight_margin_fallbacks[j] = res["used_tight_margin"]
             self.region_routes[j] = res["region_route"]
             self.abstract_paths[j] = res["abstract_path"]
             self.portals_used[j] = res["portals_used"]
@@ -328,6 +333,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         self.abstract_expansions[j] += res["abstract_expansions"]
         self.fine_expansions[j] += res["fine_expansions"]
         self.planning_fallbacks[j] = self.planning_fallbacks[j] or res["used_fallback"]
+        self.planning_tight_margin_fallbacks[j] = self.planning_tight_margin_fallbacks.get(j, False) or res["used_tight_margin"]
         self.stall_counters[j] = 0
 
         if res["path_valid"]:
@@ -376,7 +382,10 @@ class AStarGuidedEnv(MultiUAVEnv):
 
     def _get_observations(self) -> Dict[int, np.ndarray]:
         rem_time = max(0.0, float(self.episode_length - self.current_step)) / max(1.0, float(self.episode_length))
-        peer_alive = {j: not self.collided_uavs.get(j, False) for j in range(self.num_uavs)}
+        if self.cfg.physics.terminate_on_collision:
+            peer_alive = {j: not self.collided_uavs.get(j, False) for j in range(self.num_uavs)}
+        else:
+            peer_alive = {j: True for j in range(self.num_uavs)}
         controllers_ready = getattr(self, "_guided_controllers_valid", False)
         scans = self._last_obs_scans
         devs = self._last_path_devs
@@ -513,6 +522,12 @@ class AStarGuidedEnv(MultiUAVEnv):
 
         if is_corridor:
             total_reward = float(total_reward + ablation_delta)
+            sharing = str(getattr(r_cfg, "reward_sharing", "matched_team")).lower().strip()
+            if sharing in ("matched_team", "team"):
+                was_arr = info.get("was_arrived", {})
+                for j in range(self.num_uavs):
+                    if not (was_arr.get(j, False) and p_cfg.stop_on_arrival):
+                        info["individual_rewards"][j] = float(total_reward)
         info["reward_components"]["path_progress"] = float(comp_path_prog_sum)
         info["reward_components"]["deviation"] = float(comp_dev_sum)
 
@@ -541,6 +556,7 @@ class AStarGuidedEnv(MultiUAVEnv):
             info["replanning_times_ms"] = dict(self.replanning_times_ms)
             info["cached_query_times_ms"] = dict(self.cached_query_times_ms)
             info["planning_fallbacks"] = dict(self.planning_fallbacks)
+            info["planning_tight_margin_fallbacks"] = dict(self.planning_tight_margin_fallbacks)
             info["abstract_expansions"] = dict(self.abstract_expansions)
             info["fine_expansions"] = dict(self.fine_expansions)
             info["planning_times_ms"] = dict(self.planning_times_ms)

@@ -24,7 +24,12 @@ import numpy as np
 
 from config import ENV_PRESETS, MasterConfig, get_preset_config
 from env import AStarGuidedEnv, MultiUAVEnv
-from env.geometry import compute_min_obstacle_clearance_3d, is_point_valid_3d, normalize_obstacles
+from env.geometry import (
+    compute_min_obstacle_clearance_3d,
+    is_point_valid_3d,
+    nearest_and_sensed_obstacles_3d,
+    normalize_obstacles,
+)
 from models import (
     AStarBaseline,
     AStarORCABaseline,
@@ -122,7 +127,11 @@ class FlightEngine:
             cfg.airspace.z_min, cfg.airspace.z_max = b[4], b[5]
 
         if "obstacles" in payload and isinstance(payload["obstacles"], list):
-            cfg.airspace.obstacles = payload["obstacles"]
+            active_obs = [
+                o for o in payload["obstacles"]
+                if not (isinstance(o, dict) and o.get("enabled") is False)
+            ]
+            cfg.airspace.obstacles = active_obs
 
         if "d_safe" in payload:
             cfg.physics.d_safe = float(payload["d_safe"])
@@ -264,6 +273,101 @@ class FlightEngine:
                     return None, None, f"UAV {a} and UAV {b} goals violate d_safe={cfg.physics.d_safe}m separation."
 
         return starts, goals, None
+
+    def get_model_status(self) -> Dict[str, Any]:
+        """Reports strict `nav_only_v1` checkpoint availability per RL planner."""
+        candidates = discover_nav_checkpoints(self.checkpoint_root)
+        spec_map = {
+            "hpa_mappo": ("mappo", "hpa_residual", 72, 194),
+            "astar_mappo": ("mappo", "astar_residual", 72, 194),
+            "mappo_pure": ("mappo", "pure", 57, 134),
+            "ippo": ("ippo", None, 57, 134),
+            "maddpg": ("maddpg", None, 57, 134),
+            "cppo": ("cppo", None, 134, 134),
+        }
+        planners_status: Dict[str, Any] = {}
+        for p_id, (algo, variant, obs_d, state_d) in spec_map.items():
+            matched_4 = [
+                c for c in candidates
+                if c.get("algorithm") == algo
+                and c.get("num_uavs") == 4
+                and (algo == "cppo" or c.get("obs_dim") == obs_d)
+                and (algo == "ippo" or c.get("state_dim") == state_d)
+                and (variant is None or c.get("policy_variant") == variant)
+            ]
+            planners_status[p_id] = {
+                "ready_4uav": len(matched_4) > 0,
+                "expected_algorithm": algo,
+                "expected_variant": variant,
+                "checkpoints": matched_4,
+            }
+        return {"planners": planners_status, "checkpoints": candidates}
+
+    def generate_random_endpoints(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Generates obstacle-free, peer-separated random starts & goals on active world."""
+        cfg = self._build_cfg(payload)
+        seed_val = payload.get("seed")
+        rng = np.random.default_rng(int(seed_val) if seed_val is not None else None)
+
+        bounds = (
+            cfg.airspace.x_min, cfg.airspace.x_max,
+            cfg.airspace.y_min, cfg.airspace.y_max,
+            cfg.airspace.z_min, cfg.airspace.z_max,
+        )
+        num_uavs = cfg.physics.num_uavs
+        margin = cfg.physics.obstacle_margin
+        min_sep = max(cfg.physics.d_safe + 2.0, 10.0)
+        x_lo, x_hi = bounds[0] + 10.0, bounds[1] - 10.0
+        y_lo, y_hi = bounds[2] + 10.0, bounds[3] - 10.0
+        z_lo, z_hi = max(bounds[4] + 6.0, 8.0), min(bounds[5] - 12.0, 48.0)
+        if x_hi <= x_lo:
+            x_lo, x_hi = bounds[0] + 2.0, bounds[1] - 2.0
+        if y_hi <= y_lo:
+            y_lo, y_hi = bounds[2] + 2.0, bounds[3] - 2.0
+        if z_hi <= z_lo:
+            z_lo, z_hi = bounds[4] + 2.0, bounds[5] - 2.0
+
+        starts: List[List[float]] = []
+        goals: List[List[float]] = []
+
+        for j in range(num_uavs):
+            sp_best = None
+            gp_best = None
+            for _ in range(400):
+                cand_s = np.array([rng.uniform(x_lo, x_hi), rng.uniform(y_lo, y_hi), rng.uniform(z_lo, z_hi)], dtype=np.float32)
+                if not is_point_valid_3d(cand_s, cfg.airspace.obstacles, bounds=bounds, margin=margin):
+                    continue
+                if any(float(np.linalg.norm(cand_s - np.asarray(p))) < min_sep for p in starts):
+                    continue
+                sp_best = cand_s
+                break
+            if sp_best is None:
+                return {"error": f"Could not sample valid start for UAV {j} under active obstacles.", "starts": [], "goals": []}
+
+            for _ in range(400):
+                cand_g = np.array([rng.uniform(x_lo, x_hi), rng.uniform(y_lo, y_hi), rng.uniform(z_lo, z_hi)], dtype=np.float32)
+                if not is_point_valid_3d(cand_g, cfg.airspace.obstacles, bounds=bounds, margin=margin):
+                    continue
+                if float(np.linalg.norm(cand_g - sp_best)) < 45.0:
+                    continue
+                if any(float(np.linalg.norm(cand_g - np.asarray(p))) < min_sep for p in goals):
+                    continue
+                gp_best = cand_g
+                break
+            if gp_best is None:
+                return {"error": f"Could not sample valid goal for UAV {j} under active obstacles.", "starts": [], "goals": []}
+
+            starts.append([round(float(x), 1) for x in sp_best])
+            goals.append([round(float(x), 1) for x in gp_best])
+
+        return {
+            "mode": "single_uav_diagnostic" if num_uavs == 1 else "multi_uav_4",
+            "num_uavs": num_uavs,
+            "starts": starts,
+            "goals": goals,
+            "source": starts[0],
+            "target": goals[0],
+        }
 
     def get_world_state(self, preset: str = "benchmark", diagnostic_single_uav: bool = False) -> Dict[str, Any]:
         cfg = get_preset_config(preset)
@@ -443,6 +547,7 @@ class FlightEngine:
                 env=env,
                 trajectories=trajectories,
                 min_clear_per_uav=min_clear_per_uav,
+                per_uav_interv_counts={j: 0 for j in range(num_uavs)},
                 steps_timeline=[],
                 inf_times_ms=[],
                 ep_obs_cols=0,
@@ -459,6 +564,7 @@ class FlightEngine:
         ep_obs_cols = 0
         ep_peer_cols = 0
         min_peer_sep = 100.0
+        per_uav_interv_counts: Dict[int, int] = {j: 0 for j in range(num_uavs)}
         last_info: Dict[str, Any] = {}
 
         # Step 0 snapshot
@@ -469,6 +575,7 @@ class FlightEngine:
                 norm_obs=norm_obs,
                 planner=planner,
                 info={},
+                raw_actions={},
                 controller=controller,
             )
         )
@@ -492,8 +599,10 @@ class FlightEngine:
             ep_obs_cols += int(last_info.get("actual_obstacle_collisions", 0))
             ep_peer_cols += int(last_info.get("actual_peer_collisions", 0))
             min_peer_sep = min(min_peer_sep, float(last_info.get("min_inter_uav_separation", 100.0)))
-
+            step_intervs = last_info.get("per_uav_interventions") or {}
             for j in range(num_uavs):
+                if step_intervs.get(j, False):
+                    per_uav_interv_counts[j] += 1
                 trajectories[j].append([round(float(x), 3) for x in env.positions[j]])
                 c_j = float(compute_min_obstacle_clearance_3d(env.positions[j], norm_obs, margin=0.0, default_if_empty=50.0))
                 min_clear_per_uav[j] = min(min_clear_per_uav[j], c_j)
@@ -505,6 +614,7 @@ class FlightEngine:
                     norm_obs=norm_obs,
                     planner=planner,
                     info=last_info,
+                    raw_actions=actions,
                     controller=controller,
                 )
             )
@@ -534,6 +644,7 @@ class FlightEngine:
             env=env,
             trajectories=trajectories,
             min_clear_per_uav=min_clear_per_uav,
+            per_uav_interv_counts=per_uav_interv_counts,
             steps_timeline=steps_timeline,
             inf_times_ms=inf_times_ms,
             ep_obs_cols=ep_obs_cols,
@@ -552,10 +663,13 @@ class FlightEngine:
         norm_obs: Tuple[Any, ...],
         planner: str,
         info: Dict[str, Any],
+        raw_actions: Optional[Dict[int, np.ndarray]] = None,
         controller: Any = None,
     ) -> Dict[str, Any]:
         is_guided = isinstance(env, AStarGuidedEnv)
+        is_rl = planner in RL_PLANNERS
         sens_r = float(env.cfg.perception.sensing_radius)
+        v_max = max(1e-6, float(env.cfg.physics.v_max))
         uav_states: List[Dict[str, Any]] = []
         reg_size = float(env.cfg.planner.region_size)
 
@@ -566,18 +680,23 @@ class FlightEngine:
         devs = info.get("path_deviations", {})
         active_wps = info.get("active_waypoints", {})
         trk_stats = info.get("tracker_statuses", {})
+        per_uav_interv = info.get("per_uav_interventions") or {}
+        raw_actions = raw_actions or {}
 
         for j in range(env.num_uavs):
             pos = env.positions[j]
             vel = env.velocities[j]
             goal = env.stations[j]
-            c_j = float(compute_min_obstacle_clearance_3d(pos, norm_obs, margin=0.0, default_if_empty=50.0))
-
-            nearby_obs = 0
-            for obs in norm_obs:
-                d_s = compute_min_obstacle_clearance_3d(pos, (obs,), margin=0.0, default_if_empty=50.0)
-                if d_s <= sens_r:
-                    nearby_obs += 1
+            c_j, nvx, nvy, nvz, sensed_entries = nearest_and_sensed_obstacles_3d(
+                pos,
+                norm_obs,
+                sensing_radius=sens_r,
+                margin=0.0,
+            )
+            nearby_obs = len(sensed_entries)
+            obs_vec_raw = np.array([nvx, nvy, nvz], dtype=np.float32)
+            obs_vec_norm = float(np.linalg.norm(obs_vec_raw))
+            near_rel = (obs_vec_raw / obs_vec_norm) if obs_vec_norm > 1e-6 else np.zeros(3, dtype=np.float32)
 
             visible_peers: List[int] = []
             min_peer = 100.0
@@ -591,6 +710,7 @@ class FlightEngine:
                     visible_peers.append(k)
 
             active_wp_pos = None
+            widx = 0
             if is_guided and env.path_valid.get(j, False) and env.global_paths.get(j):
                 widx = min(int(active_wps.get(j, env.active_wp_indices.get(j, 0))), len(env.global_paths[j]) - 1)
                 active_wp_pos = [round(float(x), 3) for x in env.global_paths[j][widx]]
@@ -601,32 +721,87 @@ class FlightEngine:
                 int(math.floor((float(pos[2]) - env.bounds[4]) / max(1.0, reg_size))),
             ]
 
-            ref_v = ref_disps.get(j, env.reference_disps.get(j, np.zeros(3)) if is_guided else np.zeros(3))
-            lcorr_v = corr_disps.get(j, np.zeros(3))
-            wcorr_v = wcorr_disps.get(j, np.zeros(3))
+            ref_vec_out = None
+            if is_guided:
+                rv = ref_disps.get(j, env.reference_disps.get(j, np.zeros(3)))
+                ref_vec_out = [round(float(rv[0]), 3), round(float(rv[1]), 3), round(float(rv[2]), 3)]
+
+            lcorr_out = None
+            wcorr_out = None
+            if is_rl:
+                lcv = corr_disps.get(j, np.zeros(3))
+                wcv = wcorr_disps.get(j, np.zeros(3))
+                lcorr_out = [round(float(lcv[0]), 3), round(float(lcv[1]), 3), round(float(lcv[2]), 3)]
+                wcorr_out = [round(float(wcv[0]), 3), round(float(wcv[1]), 3), round(float(wcv[2]), 3)]
+
             ex_v = exec_disps.get(j, vel * env.cfg.physics.delta_t)
+            exec_vec_out = [round(float(ex_v[0]), 3), round(float(ex_v[1]), 3), round(float(ex_v[2]), 3)]
+
+            goal_diff = goal - pos
+            goal_dist = float(np.linalg.norm(goal_diff))
+            t_rel = (goal_diff / goal_dist) if goal_dist > 1e-6 else np.zeros(3, dtype=np.float32)
+            v_rel = vel / v_max
+            obs_rel = near_rel if len(norm_obs) > 0 else np.zeros(3, dtype=np.float32)
+            raw_act = raw_actions.get(j)
+            neural_act_out = (
+                [round(float(raw_act[0]), 3), round(float(raw_act[1]), 3), round(float(raw_act[2]), 3)]
+                if (raw_act is not None and planner not in ("hpa", "astar"))
+                else None
+            )
+
+            g_cost = round(float(env.total_path_length.get(j, 0.0)), 2)
+            h_cost = round(goal_dist, 2)
+            f_cost = round(g_cost + h_cost, 2)
+            exp_nodes_cnt = (
+                int(env.abstract_expansions.get(j, 0)) + int(env.fine_expansions.get(j, 0))
+                if is_guided
+                else (int(controller.node_expansions.get(j, 0)) if controller is not None and hasattr(controller, "node_expansions") else 0)
+            )
+            if is_guided:
+                dir_note = f"{env.planner_type.upper()} waypoint #{widx} ({trk_stats.get(j, 'ACTIVE')})"
+            elif planner == "rrt_star":
+                dir_note = f"RRT* sampled tree steer (goal dist {h_cost:.1f} m)"
+            elif planner == "astar_orca":
+                dir_note = "A* ref + ORCA reciprocal velocity cone"
+            elif planner == "sapf":
+                dir_note = "Attractive-repulsive potential gradient"
+            else:
+                dir_note = f"Learned {PLANNER_LABELS.get(planner, planner)} policy step"
 
             uav_states.append({
                 "id": j,
                 "pos": [round(float(pos[0]), 3), round(float(pos[1]), 3), round(float(pos[2]), 3)],
                 "vel": [round(float(vel[0]), 3), round(float(vel[1]), 3), round(float(vel[2]), 3)],
                 "speed": round(float(np.linalg.norm(vel)), 2),
-                "dist_to_goal": round(float(np.linalg.norm(pos - goal)), 2),
-                "min_clearance": round(c_j, 2),
+                "dist_to_goal": round(goal_dist, 2),
+                "min_clearance": round(float(c_j), 2),
                 "min_peer_sep": round(min_peer, 2),
                 "arrived": bool(env.arrived_flags.get(j, False)),
                 "collided": bool(env.collided_uavs.get(j, False)),
-                "safety_intervened": bool(info.get("safety_interventions", 0) > 0),
+                "safety_intervened": bool(per_uav_interv.get(j, False)),
                 "path_deviation": round(float(devs.get(j, 0.0)), 2),
                 "active_waypoint": active_wp_pos,
-                "reference_vector": [round(float(ref_v[0]), 3), round(float(ref_v[1]), 3), round(float(ref_v[2]), 3)],
-                "learned_correction_vector": [round(float(lcorr_v[0]), 3), round(float(lcorr_v[1]), 3), round(float(lcorr_v[2]), 3)],
-                "weighted_correction_vector": [round(float(wcorr_v[0]), 3), round(float(wcorr_v[1]), 3), round(float(wcorr_v[2]), 3)],
-                "executed_vector": [round(float(ex_v[0]), 3), round(float(ex_v[1]), 3), round(float(ex_v[2]), 3)],
-                "nearby_obstacles_count": nearby_obs,
+                "reference_vector": ref_vec_out,
+                "learned_correction_vector": lcorr_out,
+                "weighted_correction_vector": wcorr_out,
+                "executed_vector": exec_vec_out,
+                "nearby_obstacles_count": int(nearby_obs),
                 "visible_peers": visible_peers,
                 "region_id": reg_id,
                 "tracker_status": trk_stats.get(j, "ACTIVE"),
+                "explanation": {
+                    "observation_target_rel": [round(float(x), 3) for x in t_rel],
+                    "observation_vel_rel": [round(float(x), 3) for x in v_rel],
+                    "observation_obstacle_rel": [round(float(x), 3) for x in obs_rel],
+                    "apf_nominal": ref_vec_out,
+                    "neural_action": neural_act_out,
+                    "executed_control": exec_vec_out,
+                    "g_cost": g_cost,
+                    "h_cost": h_cost,
+                    "f_cost": f_cost,
+                    "explored_nodes_count": exp_nodes_cnt,
+                    "direction_chosen": dir_note,
+                },
             })
 
         return {"step": step_num, "uav_states": uav_states}
@@ -640,6 +815,7 @@ class FlightEngine:
         env: MultiUAVEnv,
         trajectories: Dict[int, List[List[float]]],
         min_clear_per_uav: Dict[int, float],
+        per_uav_interv_counts: Dict[int, int],
         steps_timeline: List[Dict[str, Any]],
         inf_times_ms: List[float],
         ep_obs_cols: int,
@@ -664,6 +840,9 @@ class FlightEngine:
                 portals = [[round(float(x), 3) for x in p] for p in env.portals_used.get(j, [])]
                 reg_route = [list(r) for r in env.region_routes.get(j, [])]
                 reg_boxes = [list(hpa_boxes_lookup[tuple(r)]) for r in reg_route if tuple(r) in hpa_boxes_lookup]
+                raw_exp = env.explored_nodes_map.get(j, []) if hasattr(env, "explored_nodes_map") else []
+                step_samp = max(1, len(raw_exp) // 400) if len(raw_exp) > 400 else 1
+                exp_nodes = [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 2)] for p in raw_exp[::step_samp][:400]]
                 plan_len = float(env.planned_path_lengths.get(j, 0.0))
                 p_ms = float(env.planning_times_ms.get(j, 0.0))
                 abs_exp = int(env.abstract_expansions.get(j, 0))
@@ -674,6 +853,7 @@ class FlightEngine:
                 raw_p = rrt_planner.cached_paths.get(j) or []
                 g_path = [[round(float(x), 3) for x in p] for p in raw_p]
                 abs_path, portals, reg_route, reg_boxes = [], [], [], []
+                exp_nodes = [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 2)] for p in raw_p]
                 plan_len = float(sum(np.linalg.norm(b - a) for a, b in zip(raw_p, raw_p[1:]))) if len(raw_p) >= 2 else 0.0
                 p_ms = float(rrt_planner.planning_times.get(j, 0.0))
                 abs_exp = 0
@@ -681,7 +861,7 @@ class FlightEngine:
                 fb = False
                 replan_c = int(rrt_planner.replanning_counts.get(j, 0))
             else:
-                g_path, abs_path, portals, reg_route, reg_boxes = [], [], [], [], []
+                g_path, abs_path, portals, reg_route, reg_boxes, exp_nodes = [], [], [], [], [], []
                 plan_len, p_ms, abs_exp, fine_exp, fb, replan_c = 0.0, 0.0, 0, 0, False, 0
 
             total_plan_ms += p_ms
@@ -699,16 +879,18 @@ class FlightEngine:
                 "portals_used": portals,
                 "region_route": reg_route,
                 "region_boxes": reg_boxes,
+                "explored_nodes": exp_nodes,
                 "trajectory": trajectories[j],
-                "planned_path_length": round(plan_len, 2),
+                "planned_path_length": round(plan_len, 2) if (is_guided or rrt_planner is not None) else None,
                 "executed_path_length": round(exec_len, 2),
-                "planning_time_ms": round(p_ms, 2),
+                "planning_time_ms": round(p_ms, 2) if (is_guided or rrt_planner is not None) else None,
                 "abstract_expansions": abs_exp,
                 "fine_expansions": fine_exp,
                 "used_fallback": fb,
                 "arrived": bool(env.arrived_flags.get(j, False)),
                 "arrival_step": env.first_arrival_steps.get(j),
                 "collided": bool(env.collided_uavs.get(j, False)),
+                "safety_interventions": int(per_uav_interv_counts.get(j, 0)),
                 "energy_j": round(float(env.cumulative_prop_energy.get(j, 0.0)), 2),
                 "min_clearance": round(min_clear_per_uav.get(j, 50.0), 2),
                 "replanning_count": replan_c,
@@ -717,7 +899,11 @@ class FlightEngine:
         total_exec_len = float(sum(env.total_path_length.values()))
         total_energy_j = float(sum(env.cumulative_prop_energy.values()))
         min_obs_clear = min(min_clear_per_uav.values(), default=50.0)
-        eff_res_w = float(env.residual_weight) if is_guided else (1.0 if planner in RL_PLANNERS else 0.0)
+        eff_res_w = float(env.residual_weight) if is_guided else (1.0 if planner in RL_PLANNERS else None)
+        cold_start_ms = round(float(getattr(env, "cold_start_prep_ms", 0.0)), 2) if is_guided else 0.0
+        cached_query_ms = round(total_plan_ms if total_plan_ms > 0 else reset_plan_ms, 2)
+        cache_src = str(getattr(getattr(env, "planner", None), "cache_source", "n/a")) if is_guided else "n/a"
+        ckpt_status = "LOADED" if ckpt_path_used else ("NONE" if planner in RL_PLANNERS else "N/A")
 
         return {
             "status": status,
@@ -745,25 +931,57 @@ class FlightEngine:
                 "fleet_mission_success": bool(last_info.get("fleet_mission_success", False)),
                 "arrival_rate_pct": round(float(last_info.get("final_arrival_rate", 0.0)), 1),
                 "actual_collisions": int(env.episode_actual_collisions),
+                "physical_collisions": int(env.episode_actual_collisions),
                 "actual_obstacle_collisions": int(ep_obs_cols),
                 "actual_peer_collisions": int(ep_peer_cols),
+                "safety_margin_violations": int(getattr(env, "episode_safety_margin_violations", 0)),
                 "proposed_collisions": int(env.episode_proposed_collisions),
                 "safety_interventions": int(env.episode_interventions),
                 "min_obstacle_clearance_m": round(min_obs_clear, 2),
-                "min_inter_uav_separation_m": round(min_peer_sep, 2),
-                "total_planned_length_m": round(total_planned_len, 2),
+                "min_inter_uav_separation_m": round(min_peer_sep, 2) if env.num_uavs > 1 else None,
+                "total_planned_length_m": round(total_planned_len, 2) if (is_guided or rrt_planner is not None) else None,
                 "total_executed_length_m": round(total_exec_len, 2),
                 "total_energy_j": round(total_energy_j, 2),
-                "total_planning_time_ms": round(total_plan_ms if total_plan_ms > 0 else reset_plan_ms, 2),
-                "mean_inference_time_ms": round(float(np.mean(inf_times_ms)) if inf_times_ms else 0.0, 3),
+                "cold_start_prep_ms": cold_start_ms,
+                "cached_query_time_ms": cached_query_ms,
+                "total_planning_time_ms": round(cold_start_ms + cached_query_ms, 2) if cache_src == "miss" else cached_query_ms,
+                "cache_source": cache_src,
+                "mean_inference_time_ms": round(float(np.mean(inf_times_ms)), 3) if inf_times_ms else 0.0,
                 "steps_count": int(env.current_step),
                 "checkpoint_loaded": bool(ckpt_path_used is not None),
+                "checkpoint_status": ckpt_status,
                 "checkpoint_path": ckpt_path_used,
                 "effective_residual_weight": eff_res_w,
             },
             "uavs": uavs_out,
             "steps_timeline": steps_timeline,
         }
+
+    def compare_flights(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Runs matched synchronous multi-algorithm comparison keeping full visual trajectories."""
+        planners = payload.get("planners") or list(PLANNER_LABELS.keys())
+        ckpt_map = payload.get("checkpoint_paths") or {}
+        if not isinstance(ckpt_map, dict):
+            ckpt_map = {}
+
+        comparisons: List[Dict[str, Any]] = []
+        for p_id in planners:
+            sub_payload = dict(payload)
+            sub_payload["planner"] = p_id
+            if p_id in ckpt_map and ckpt_map[p_id]:
+                sub_payload["checkpoint_path"] = ckpt_map[p_id]
+            res = self.simulate_mission(sub_payload)
+            comparisons.append({
+                "planner": p_id,
+                "label": PLANNER_LABELS.get(p_id, p_id),
+                "status": res["status"],
+                "error": res.get("error"),
+                "world": res.get("world"),
+                "fleet": res["fleet"],
+                "uavs": res.get("uavs", []),
+                "steps_timeline": res.get("steps_timeline", []),
+            })
+        return {"comparisons": comparisons}
 
     @staticmethod
     def _error_response(
@@ -773,6 +991,7 @@ class FlightEngine:
         cfg: MasterConfig,
         message: str,
     ) -> Dict[str, Any]:
+        ckpt_status = "MISSING" if status == "CHECKPOINT_NOT_LOADED" else ("INCOMPATIBLE" if status == "INCOMPATIBLE_CHECKPOINT" else "ERROR")
         return {
             "status": status,
             "error": message,
@@ -796,24 +1015,30 @@ class FlightEngine:
                 "planner_label": PLANNER_LABELS.get(planner, planner),
                 "mode": mode_str,
                 "num_uavs": cfg.physics.num_uavs,
-                "fleet_mission_success": False,
-                "arrival_rate_pct": 0.0,
-                "actual_collisions": 0,
-                "actual_obstacle_collisions": 0,
-                "actual_peer_collisions": 0,
-                "proposed_collisions": 0,
-                "safety_interventions": 0,
-                "min_obstacle_clearance_m": 0.0,
-                "min_inter_uav_separation_m": 0.0,
-                "total_planned_length_m": 0.0,
-                "total_executed_length_m": 0.0,
-                "total_energy_j": 0.0,
-                "total_planning_time_ms": 0.0,
-                "mean_inference_time_ms": 0.0,
+                "fleet_mission_success": None,
+                "arrival_rate_pct": None,
+                "actual_collisions": None,
+                "physical_collisions": None,
+                "actual_obstacle_collisions": None,
+                "actual_peer_collisions": None,
+                "safety_margin_violations": None,
+                "proposed_collisions": None,
+                "safety_interventions": None,
+                "min_obstacle_clearance_m": None,
+                "min_inter_uav_separation_m": None,
+                "total_planned_length_m": None,
+                "total_executed_length_m": None,
+                "total_energy_j": None,
+                "cold_start_prep_ms": None,
+                "cached_query_time_ms": None,
+                "total_planning_time_ms": None,
+                "cache_source": "n/a",
+                "mean_inference_time_ms": None,
                 "steps_count": 0,
                 "checkpoint_loaded": False,
+                "checkpoint_status": ckpt_status,
                 "checkpoint_path": None,
-                "effective_residual_weight": 0.0,
+                "effective_residual_weight": None,
                 "error": message,
             },
             "uavs": [],

@@ -75,9 +75,26 @@ def parse_obstacle(obs: Any) -> NormalizedObstacle:
         z_max = float(obs.get("z_max", h))
         return NormalizedObstacle("cylinder", cx, cy, 0.5 * (z_min + z_max), r, z_min, z_max)
 
+    if isinstance(obs, (list, tuple)) and len(obs) >= 5 and isinstance(obs[0], str):
+        kind = str(obs[0]).lower()
+        if kind == "sphere":
+            cx, cy, cz, r = float(obs[1]), float(obs[2]), float(obs[3]), float(obs[4])
+            return NormalizedObstacle("sphere", cx, cy, cz, r, cz - r, cz + r)
+        cx, cy, r, h = float(obs[1]), float(obs[2]), float(obs[3]), float(obs[4])
+        z_min = float(obs[5]) if len(obs) >= 6 else 0.0
+        z_max = float(obs[6]) if len(obs) >= 7 else h
+        return NormalizedObstacle("cylinder", cx, cy, 0.5 * (z_min + z_max), r, z_min, z_max)
+
     if len(obs) == 5:
-        cx, cy, cz, r = float(obs[0]), float(obs[1]), float(obs[2]), float(obs[3])
-        return NormalizedObstacle("sphere", cx, cy, cz, r, cz - r, cz + r)
+        if isinstance(obs[4], str):
+            kind = str(obs[4]).lower()
+            if kind == "sphere":
+                cx, cy, cz, r = float(obs[0]), float(obs[1]), float(obs[2]), float(obs[3])
+                return NormalizedObstacle("sphere", cx, cy, cz, r, cz - r, cz + r)
+            cx, cy, r, h = float(obs[0]), float(obs[1]), float(obs[2]), float(obs[3])
+            return NormalizedObstacle("cylinder", cx, cy, 0.5 * h, r, 0.0, h)
+        cx, cy, r, z_min, z_max = float(obs[0]), float(obs[1]), float(obs[2]), float(obs[3]), float(obs[4])
+        return NormalizedObstacle("cylinder", cx, cy, 0.5 * (z_min + z_max), r, z_min, z_max)
 
     cx, cy, r, h = float(obs[0]), float(obs[1]), float(obs[2]), float(obs[3])
     return NormalizedObstacle("cylinder", cx, cy, 0.5 * h, r, 0.0, h)
@@ -383,6 +400,37 @@ def obstacle_surface_distance_and_vector_3d(
     return float(d_val), np.array([vx, vy, vz], dtype=np.float32)
 
 
+def obstacle_outward_normal_3d(
+    pos: Any,
+    raw_obs: Any,
+    margin: float = 0.0,
+) -> Tuple[float, np.ndarray]:
+    """Returns `(d_surface - margin, unit_outward_normal)` pointing away from obstacle even when inside skin."""
+    obs = raw_obs if isinstance(raw_obs, NormalizedObstacle) else parse_obstacle(raw_obs)
+    px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+    d_val, vx, vy, vz = _surface_dist_vec_scalars(px, py, pz, obs, margin=margin)
+    if obs.kind == "sphere":
+        ox, oy, oz = px - obs.cx, py - obs.cy, pz - obs.cz
+        onorm = math.sqrt(ox * ox + oy * oy + oz * oz)
+        if onorm > 1e-6:
+            return float(d_val), np.array([ox / onorm, oy / onorm, oz / onorm], dtype=np.float32)
+        return float(d_val), np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    d_phys = d_val + float(margin)
+    v_norm = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if d_phys >= 0.0 and v_norm > 1e-6:
+        # Outside physical obstacle: vec_to_surf points toward surface -> negate for outward normal
+        return float(d_val), np.array([-vx / v_norm, -vy / v_norm, -vz / v_norm], dtype=np.float32)
+    if d_phys < 0.0 and v_norm > 1e-6:
+        # Inside physical cylinder: vec_to_surf points from interior pos toward exit surface -> same sign is outward!
+        return float(d_val), np.array([vx / v_norm, vy / v_norm, vz / v_norm], dtype=np.float32)
+    ox, oy = px - obs.cx, py - obs.cy
+    r_xy = math.hypot(ox, oy)
+    if r_xy > 1e-6:
+        return float(d_val), np.array([ox / r_xy, oy / r_xy, 0.0], dtype=np.float32)
+    return float(d_val), np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+
 def nearest_and_sensed_obstacles_3d(
     pos: Any,
     obstacles: Sequence[Any],
@@ -397,12 +445,14 @@ def nearest_and_sensed_obstacles_3d(
     """
     px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
     obs_seq = obstacles.obstacles if isinstance(obstacles, ObstacleTable) else normalize_obstacles(obstacles)
-    min_c = 50.0
+    if not obs_seq:
+        return 50.0, 0.0, 0.0, 0.0, []
+
+    min_c = float("inf")
     nvx = nvy = nvz = 0.0
     sensed: List[Tuple[float, float, float, float, NormalizedObstacle]] = []
 
     for obs in obs_seq:
-        # Fast AABB broad-phase skip when strictly looking only inside large margins
         d_s, vx, vy, vz = _surface_dist_vec_scalars(px, py, pz, obs, margin=margin)
         if d_s < min_c:
             min_c = d_s
@@ -412,6 +462,8 @@ def nearest_and_sensed_obstacles_3d(
 
     if len(sensed) > 1:
         sensed.sort(key=lambda item: item[0])
+    if min_c == float("inf"):
+        min_c = 50.0
     return float(min_c), float(nvx), float(nvy), float(nvz), sensed
 
 
@@ -488,9 +540,19 @@ def segment_min_obstacle_clearance_3d(
     dz = p1z - p0z
     d2_xyz = dx * dx + dy * dy + dz * dz
     d2_xy = dx * dx + dy * dy
+    seg_len = math.sqrt(d2_xyz)
+    seg_min_x, seg_max_x = (p0x, p1x) if p0x <= p1x else (p1x, p0x)
+    seg_min_y, seg_max_y = (p0y, p1y) if p0y <= p1y else (p1y, p0y)
+    seg_min_z, seg_max_z = (p0z, p1z) if p0z <= p1z else (p1z, p0z)
 
     best = float("inf")
     for obs in obs_seq:
+        if best < float("inf"):
+            bx = (obs.cx - obs.radius - seg_max_x) if seg_max_x < (obs.cx - obs.radius) else ((seg_min_x - (obs.cx + obs.radius)) if seg_min_x > (obs.cx + obs.radius) else 0.0)
+            by = (obs.cy - obs.radius - seg_max_y) if seg_max_y < (obs.cy - obs.radius) else ((seg_min_y - (obs.cy + obs.radius)) if seg_min_y > (obs.cy + obs.radius) else 0.0)
+            bz = (obs.z_min - seg_max_z) if seg_max_z < obs.z_min else ((seg_min_z - obs.z_max) if seg_min_z > obs.z_max else 0.0)
+            if (bx - margin >= best) or (by - margin >= best) or (bz - margin >= best):
+                continue
         if obs.kind == "sphere":
             # Analytical minimum of distance from segment to sphere center minus radius
             if d2_xyz > 1e-12:
@@ -529,7 +591,7 @@ def segment_min_obstacle_clearance_3d(
                 )
                 if d_s < local_min:
                     local_min = d_s
-            if local_min >= -margin:
+            if -margin <= local_min <= (0.25 * seg_len + 0.5):
                 # Double-check exact continuous cylinder intersection in case thin chord entered between samples
                 hit, t_hit = check_segment_cylinder_3d(
                     p0, p1, obs.cx, obs.cy, obs.radius, obs.z_min, obs.z_max, margin=margin

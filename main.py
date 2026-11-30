@@ -15,13 +15,14 @@ Examples:
   python main.py info
   python main.py train --algo mappo --policy hpa_residual --episodes 1000 --seed 42
   python main.py train --algo mappo --policy pure --episodes 1000 --seed 42
-  python main.py eval --methods astar hpa rrt_star sapf --preset benchmark --num_episodes 10
+  python main.py eval --methods astar hpa astar_orca --preset benchmark --num_episodes 10
+  python main.py plot --results_dir results/nav_only --pdf
   python main.py sim --port 5000
         """,
     )
     parser.add_argument(
         "command",
-        choices=["info", "train", "eval", "sim"],
+        choices=["info", "train", "eval", "plot", "sim"],
         help="Subcommand to execute",
     )
     args, rest = parser.parse_known_args()
@@ -39,6 +40,12 @@ Examples:
         from evaluate import run_benchmark
 
         run_benchmark(eval_parse_args(rest))
+    elif args.command == "plot":
+        from generate_publication_plots import generate_all
+        from generate_publication_plots import parse_args as plot_parse_args
+
+        p_args = plot_parse_args(rest)
+        generate_all(p_args.results_dir, save_pdf=bool(p_args.pdf))
     elif args.command == "sim":
         sim_p = argparse.ArgumentParser(prog="main.py sim")
         sim_p.add_argument("--host", default="127.0.0.1")

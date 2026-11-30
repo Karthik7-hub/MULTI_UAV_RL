@@ -38,22 +38,22 @@ from utils.device import DeviceManager, set_global_seeds
 
 
 CURRICULUM_STAGES = [
-    {"stage": 1, "name": "obstacle_free", "modes": ["obstacle_free"], "ratio": 1.00, "min_eps": 25, "gate_sr": 0.75},
-    {"stage": 2, "name": "single_obstacle", "modes": ["single_obstacle"], "ratio": 1.00, "min_eps": 30, "gate_sr": 0.70},
-    {"stage": 3, "name": "four_obstacles", "modes": ["sparse"], "ratio": 1.00, "min_eps": 40, "gate_sr": 0.65},
+    {"stage": 1, "name": "obstacle_free", "modes": ["obstacle_free"], "ratio": 0.45, "min_eps": 25, "gate_sr": 0.75},
+    {"stage": 2, "name": "single_obstacle", "modes": ["single_obstacle"], "ratio": 0.55, "min_eps": 30, "gate_sr": 0.70},
+    {"stage": 3, "name": "four_obstacles", "modes": ["sparse"], "ratio": 0.70, "min_eps": 40, "gate_sr": 0.65},
     {
         "stage": 4,
-        "name": "corridor_bottleneck",
-        "modes": ["corridor", "opposing", "bottleneck"],
-        "ratio": 1.00,
+        "name": "cooperative_crossing_bottleneck",
+        "modes": ["crossing", "corridor", "opposing", "bottleneck"],
+        "ratio": 0.80,
         "min_eps": 55,
         "gate_sr": 0.60,
     },
-    {"stage": 5, "name": "eight_obstacles", "modes": ["eight_obstacles"], "ratio": 1.00, "min_eps": 70, "gate_sr": 0.55},
+    {"stage": 5, "name": "eight_obstacles", "modes": ["eight_obstacles"], "ratio": 0.90, "min_eps": 70, "gate_sr": 0.55},
     {
         "stage": 6,
-        "name": "twenty_and_unseen",
-        "modes": ["dense", "default", "nav_general", "unseen"],
+        "name": "dense_multi_uav_mix",
+        "modes": ["dense", "default", "nav_general", "random_clutter", "crossing", "opposing", "bottleneck"],
         "ratio": 1.00,
         "min_eps": 999999,
         "gate_sr": 1.01,
@@ -214,6 +214,8 @@ def create_agent(args: argparse.Namespace, cfg: MasterConfig, obs_dim: int, stat
             critic_hidden_dim=cfg.mappo.critic_hidden_dim,
             v_max=cfg.physics.v_max,
             delta_t=cfg.physics.delta_t,
+            d_safe=cfg.physics.d_safe,
+            reach_tolerance=cfg.physics.reach_tolerance,
             actor_lr=cfg.mappo.actor_lr,
             critic_lr=cfg.mappo.critic_lr,
             gamma=cfg.mappo.gamma,
@@ -231,6 +233,7 @@ def create_agent(args: argparse.Namespace, cfg: MasterConfig, obs_dim: int, stat
             voxel_resolution=cfg.planner.voxel_resolution,
             reward_mode=cfg.rewards.reward_mode,
             normalize_values=cfg.mappo.normalize_values,
+            bounded_gaussian=bool(getattr(args, "bounded_gaussian", False)),
             device=args.device,
         )
     if algo == "ippo":
@@ -241,6 +244,9 @@ def create_agent(args: argparse.Namespace, cfg: MasterConfig, obs_dim: int, stat
             critic_hidden_dim=cfg.mappo.critic_hidden_dim,
             v_max=cfg.physics.v_max,
             delta_t=cfg.physics.delta_t,
+            d_safe=cfg.physics.d_safe,
+            reach_tolerance=cfg.physics.reach_tolerance,
+            sensing_radius=cfg.perception.sensing_radius,
             actor_lr=cfg.mappo.actor_lr,
             critic_lr=cfg.mappo.critic_lr,
             gamma=cfg.mappo.gamma,
@@ -249,6 +255,7 @@ def create_agent(args: argparse.Namespace, cfg: MasterConfig, obs_dim: int, stat
             entropy_coef=cfg.mappo.entropy_coef,
             ppo_epochs=cfg.mappo.ppo_epochs,
             batch_size=cfg.mappo.batch_size,
+            normalize_values=cfg.mappo.normalize_values,
             device=args.device,
         )
     if algo == "cppo":
@@ -259,6 +266,9 @@ def create_agent(args: argparse.Namespace, cfg: MasterConfig, obs_dim: int, stat
             critic_hidden_dim=cfg.mappo.critic_hidden_dim,
             v_max=cfg.physics.v_max,
             delta_t=cfg.physics.delta_t,
+            d_safe=cfg.physics.d_safe,
+            reach_tolerance=cfg.physics.reach_tolerance,
+            sensing_radius=cfg.perception.sensing_radius,
             actor_lr=cfg.mappo.actor_lr,
             critic_lr=cfg.mappo.critic_lr,
             gamma=cfg.mappo.gamma,
@@ -267,6 +277,7 @@ def create_agent(args: argparse.Namespace, cfg: MasterConfig, obs_dim: int, stat
             entropy_coef=cfg.mappo.entropy_coef,
             ppo_epochs=cfg.mappo.ppo_epochs,
             batch_size=cfg.mappo.batch_size,
+            normalize_values=cfg.mappo.normalize_values,
             device=args.device,
         )
     if algo == "maddpg":
@@ -278,6 +289,9 @@ def create_agent(args: argparse.Namespace, cfg: MasterConfig, obs_dim: int, stat
             critic_hidden_dim=cfg.mappo.critic_hidden_dim,
             v_max=cfg.physics.v_max,
             delta_t=cfg.physics.delta_t,
+            d_safe=cfg.physics.d_safe,
+            reach_tolerance=cfg.physics.reach_tolerance,
+            sensing_radius=cfg.perception.sensing_radius,
             batch_size=cfg.mappo.batch_size,
             device=args.device,
         )
@@ -380,7 +394,8 @@ def _target_val_modes(args: argparse.Namespace) -> List[str]:
     if args.preset == "empty":
         return ["obstacle_free"]
     if args.curriculum:
-        return ["default", "single_obstacle", "nav_general", "unseen"]
+        # Never validate/select checkpoints on held-out test topologies ("unseen" / "heldout")!
+        return ["default", "single_obstacle", "crossing", "nav_general"]
     return [str(args.scenario_mode)]
 
 
@@ -400,16 +415,59 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         cfg.planner.planner_type = "astar"
 
     num_envs = max(1, int(args.num_envs))
-    if num_envs > 1 and algo not in ("mappo", "ippo"):
-        raise ValueError(f"--num_envs > 1 vectorized rollout currently supports mappo/ippo (got algo={algo!r}).")
-
     need_critic_state = (algo != "ippo")
     val_env = create_env(cfg, policy, lightweight_telemetry=True, build_state=False)
     agent = create_agent(args, cfg, obs_dim=val_env.obs_dim, state_dim=val_env.state_dim, num_uavs=val_env.num_uavs)
 
+    curr_stage_idx = (args.stage_override - 1) if args.stage_override else (0 if args.curriculum else 5)
+    stage_steps_acc: Dict[int, int] = {s["stage"]: 0 for s in CURRICULUM_STAGES}
+    stage_eps_acc: Dict[int, int] = {s["stage"]: 0 for s in CURRICULUM_STAGES}
+    stage_episodes = 0
+    best_score: Tuple[float, float, float] = (-1.0, -1e9, -1e9)
+    best_clean_sr_streak = 0
+    total_env_steps = 0
+    start_ep = 0
+    completed_episodes = 0
+    last_val_ep = 0
+    last_val_metrics = {
+        "clean_success": 0.0,
+        "fleet_arrived": 0.0,
+        "arrival_rate": 0.0,
+        "collision_rate": 0.0,
+        "constraint_rate": 0.0,
+        "mean_reward": 0.0,
+    }
+
     if args.resume_from:
-        agent.load_checkpoint(args.resume_from, actor_only=False)
-        print(f"[Train] Resumed compatible checkpoint: {args.resume_from}")
+        ckpt = agent.load_checkpoint(args.resume_from, actor_only=False, load_optimizers=True)
+        extra = ckpt.get("extra_metadata", {}) or {}
+        ts = extra.get("train_state") if isinstance(extra.get("train_state"), dict) else extra
+        start_ep = int(ts.get("episode", 0))
+        completed_episodes = start_ep
+        total_env_steps = int(ts.get("total_env_steps", 0))
+        if not args.stage_override and "curr_stage_idx" in ts:
+            curr_stage_idx = max(0, min(len(CURRICULUM_STAGES) - 1, int(ts["curr_stage_idx"])))
+        stage_episodes = int(ts.get("stage_episodes", 0))
+        if isinstance(ts.get("stage_steps_acc"), dict):
+            for k, v in ts["stage_steps_acc"].items():
+                if int(k) in stage_steps_acc:
+                    stage_steps_acc[int(k)] = int(v)
+        if isinstance(ts.get("stage_eps_acc"), dict):
+            for k, v in ts["stage_eps_acc"].items():
+                if int(k) in stage_eps_acc:
+                    stage_eps_acc[int(k)] = int(v)
+        if isinstance(ts.get("best_score"), (list, tuple)) and len(ts["best_score"]) == 3:
+            best_score = (float(ts["best_score"][0]), float(ts["best_score"][1]), float(ts["best_score"][2]))
+        best_clean_sr_streak = int(ts.get("best_clean_sr_streak", 0))
+        last_val_ep = int(ts.get("last_val_ep", start_ep))
+        if isinstance(ts.get("last_val_metrics"), dict):
+            last_val_metrics.update(ts["last_val_metrics"])
+        # Advance global RNG past previously consumed episodes cleanly
+        set_global_seeds(int(args.seed) + start_ep * 101)
+        print(
+            f"[Train] Resumed checkpoint: {args.resume_from} "
+            f"(ep={start_ep}, steps={total_env_steps}, stage={curr_stage_idx + 1})"
+        )
 
     run_tag = args.run_name or f"{algo}_{policy}_{args.preset}_s{args.seed}"
     ckpt_dir = os.path.join(args.output_dir, "checkpoints", run_tag)
@@ -429,8 +487,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "Obs / State Dim": f"{val_env.obs_dim} / {val_env.state_dim}",
             "Num Envs / Vec": f"{num_envs} / {args.vec_backend}",
             "Reward Profile": f"{cfg.rewards.reward_profile} ({cfg.rewards.reward_sharing})",
-            "Curriculum": f"{args.curriculum} ({args.curriculum_schedule})",
-            "Budget": f"eps={args.episodes}, max_steps={args.total_env_steps}",
+            "Curriculum": f"{args.curriculum} ({args.curriculum_schedule}, stage={curr_stage_idx + 1})",
+            "Budget": f"eps={args.episodes} (start_ep={start_ep}), max_steps={args.total_env_steps}",
             "Validation": f"every {args.val_interval} eps x {args.val_episodes} trials",
         },
     )
@@ -438,27 +496,24 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     with open(meta_path, "w", encoding="utf-8") as mf:
         json.dump(vars(args), mf, indent=2)
 
-    curr_stage_idx = (args.stage_override - 1) if args.stage_override else (0 if args.curriculum else 5)
-    stage_steps_acc: Dict[int, int] = {s["stage"]: 0 for s in CURRICULUM_STAGES}
-    stage_eps_acc: Dict[int, int] = {s["stage"]: 0 for s in CURRICULUM_STAGES}
-    stage_episodes = 0
-    best_score: Tuple[float, float, float] = (-1.0, -1e9, -1e9)
-    best_clean_sr_streak = 0
-    total_env_steps = 0
-    completed_episodes = 0
-    last_val_ep = 0
-    last_val_metrics = {
-        "clean_success": 0.0,
-        "fleet_arrived": 0.0,
-        "arrival_rate": 0.0,
-        "collision_rate": 0.0,
-        "constraint_rate": 0.0,
-        "mean_reward": 0.0,
-    }
     last_diag: Dict[str, float] = {k: 0.0 for k in (
         "actor_loss", "critic_loss", "explained_variance", "entropy",
         "approx_kl", "clip_fraction", "actor_grad_norm", "critic_grad_norm",
     )}
+
+    def _build_train_state(ep_marker: int) -> Dict[str, Any]:
+        return {
+            "episode": int(ep_marker),
+            "total_env_steps": int(total_env_steps),
+            "curr_stage_idx": int(curr_stage_idx),
+            "stage_episodes": int(stage_episodes),
+            "stage_steps_acc": {int(k): int(v) for k, v in stage_steps_acc.items()},
+            "stage_eps_acc": {int(k): int(v) for k, v in stage_eps_acc.items()},
+            "best_score": [float(x) for x in best_score],
+            "best_clean_sr_streak": int(best_clean_sr_streak),
+            "last_val_ep": int(last_val_ep),
+            "last_val_metrics": dict(last_val_metrics),
+        }
 
     tracemalloc.start()
     t_start = time.perf_counter()
@@ -468,7 +523,6 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         target_modes = _target_val_modes(args)
         stage_idx_next = curr_stage_idx
 
-        # Reuse validation if curriculum stage modes equal target validation modes!
         stage_val: Optional[Dict[str, float]] = None
         if (
             args.curriculum
@@ -508,6 +562,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     "val_arrival_rate": val_res["arrival_rate"],
                     "val_collision_rate": val_res["collision_rate"],
                     "val_mean_reward": val_res["mean_reward"],
+                    "train_state": _build_train_state(ep_marker),
                 },
             )
 
@@ -526,16 +581,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     max_steps_budget = int(args.total_env_steps) if args.total_env_steps is not None else None
     early_stopped = False
 
-    with open(csv_path, "w", newline="", encoding="utf-8") as csv_f:
+    append_csv = bool(args.resume_from and start_ep > 0 and os.path.exists(csv_path) and os.path.getsize(csv_path) > 0)
+    with open(csv_path, "a" if append_csv else "w", newline="", encoding="utf-8") as csv_f:
         writer = csv.DictWriter(csv_f, fieldnames=CSV_COLUMNS)
-        writer.writeheader()
+        if not append_csv:
+            writer.writeheader()
 
         if num_envs == 1 and args.vec_backend != "subproc":
             # Fast single-env sequential loop (supports all 4 algos & exact sequential rollout_episodes)
             env = create_env(cfg, policy, lightweight_telemetry=True, build_state=need_critic_state)
             apf_nav = SAPFNavigator(env.active_obstacles, d_safe=cfg.physics.d_safe, v_max=cfg.physics.v_max) if policy == "residual" else None
 
-            for ep in range(1, max_eps + 1):
+            for ep in range(start_ep + 1, max_eps + 1):
                 if max_steps_budget is not None and total_env_steps >= max_steps_budget:
                     break
                 if args.curriculum and args.curriculum_schedule == "matched_fixed" and not args.stage_override:
@@ -618,9 +675,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     elif algo == "ippo":
                         agent.buffer.add(obs, act_dict, lp_dict, info["individual_rewards"], done, val_dict, terminated=info["terminated"], active_mask_dict=info.get("was_arrived"))
                     elif algo == "cppo":
-                        agent.buffer.add(state, act_arr, lp_val, reward, done, val_est, terminated=info["terminated"])
+                        agent.buffer.add(state, act_arr, lp_val, reward, done, val_est, terminated=info["terminated"], was_arrived_dict=info.get("was_arrived"))
                     elif algo == "maddpg":
-                        agent.buffer.add(obs, state, act_dict, reward, next_obs, next_state, done)
+                        agent.buffer.add(
+                            obs, state, act_dict, reward, next_obs, next_state, done,
+                            terminated=info["terminated"], was_arrived_dict=info.get("was_arrived"),
+                        )
                         if total_env_steps % 4 == 0:
                             last_diag = agent.update()
 
@@ -645,7 +705,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     agent.buffer.finish_episode(last_value=0.0 if is_term else agent.get_value(state), terminated=is_term)
                     if do_upd:
                         agent.buffer.compute_returns_and_advantages(gamma=cfg.mappo.gamma, gae_lambda=cfg.mappo.gae_lambda)
-                        last_diag = agent.update()
+                        last_diag = agent.update(kl_stop_threshold=args.kl_stop_threshold)
                 elif algo == "maddpg":
                     agent.noise_std = max(0.05, agent.noise_std * 0.995)
 
@@ -653,13 +713,14 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 stage_episodes += 1
                 stage_eps_acc[stage_num] += 1
 
-                run_val = (ep == 1) or (ep == max_eps) or budget_end or (args.val_interval > 0 and ep % args.val_interval == 0)
+                run_val = (ep == start_ep + 1) or (ep == max_eps) or budget_end or (args.val_interval > 0 and ep % args.val_interval == 0)
                 if run_val:
                     curr_stage_idx, early_stopped = _run_validation(ep, stage_info, stage_episodes)
 
                 if ep % args.checkpoint_interval == 0 or ep == max_eps or budget_end or early_stopped:
-                    agent.save_checkpoint(os.path.join(ckpt_dir, f"ep_{ep}.pt"), extra_metadata={"episode": ep, "total_env_steps": total_env_steps})
-                    agent.save_checkpoint(os.path.join(ckpt_dir, "latest_model.pt"), extra_metadata={"episode": ep, "total_env_steps": total_env_steps})
+                    ckpt_extra = {"episode": ep, "total_env_steps": total_env_steps, "train_state": _build_train_state(ep)}
+                    agent.save_checkpoint(os.path.join(ckpt_dir, f"ep_{ep}.pt"), extra_metadata=ckpt_extra)
+                    agent.save_checkpoint(os.path.join(ckpt_dir, "latest_model.pt"), extra_metadata=ckpt_extra)
 
                 arr_steps = [s for s in env.first_arrival_steps.values() if s is not None]
                 row = {
@@ -735,9 +796,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 modes=init_modes,
                 curriculum_ratio=init_ratio,
                 build_state=need_critic_state,
+                ep_offset=start_ep,
             )
             rollout_steps = int(args.rollout_steps) if args.rollout_steps is not None else int(cfg.mappo.episode_length)
-            last_val_marker = 0
+            last_val_marker = last_val_ep
             try:
                 obs_b, state_b = vec_env.reset()
                 while True:
@@ -758,6 +820,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         if algo == "ippo":
                             acts_b, lp_b = agent.select_actions_batch(obs_b, deterministic=False)
                             vals_b = agent.get_values_batch(obs_b)
+                        elif algo == "cppo":
+                            acts_b, lp_b = agent.select_actions_batch(state_b, deterministic=False)
+                            vals_b = agent.get_values_batch(state_b)
+                        elif algo == "maddpg":
+                            acts_b = agent.select_actions_batch(obs_b, deterministic=False)
                         else:
                             acts_b, lp_b = agent.select_actions_batch(obs_b, deterministic=False)
                             vals_b = agent.get_values_batch(state_b)
@@ -772,6 +839,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                                 for k_idx, (e_idx, _, _) in enumerate(trunc_boots):
                                     next_vals_b[e_idx] = boot_v[k_idx]
                             agent.buffer.add_batch(obs_b, acts_b, lp_b, indiv_b, dones_b, vals_b, terms_b, next_vals_b, active_mask_arr=mask_b)
+                        elif algo == "cppo":
+                            next_vals_b = np.zeros((num_envs,), dtype=np.float32)
+                            if trunc_boots:
+                                t_state_stack = np.stack([tb[2] for tb in trunc_boots], axis=0)
+                                boot_v = agent.get_values_batch(t_state_stack)
+                                for k_idx, (e_idx, _, _) in enumerate(trunc_boots):
+                                    next_vals_b[e_idx] = boot_v[k_idx]
+                            agent.buffer.add_batch(state_b, acts_b, lp_b, rews_b, dones_b, vals_b, terms_b, next_vals_b, active_mask_arr=mask_b)
+                        elif algo == "maddpg":
+                            agent.buffer.add_batch(obs_b, state_b, acts_b, rews_b, nobs_b, nstate_b, dones_b, terms_b, active_mask_arr=mask_b)
+                            if (total_env_steps + num_envs) % 4 == 0:
+                                last_diag = agent.update()
                         else:
                             next_vals_b = np.zeros((num_envs,), dtype=np.float32)
                             if trunc_boots:
@@ -793,19 +872,23 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         if (max_steps_budget is not None and total_env_steps >= max_steps_budget) or (max_steps_budget is None and (completed_episodes + len(pending_summaries)) >= max_eps):
                             break
 
-                    # Compute exact GAE over (T, E) rollout batch & update policy
+                    # Compute exact GAE over (T, E) rollout batch & update PPO policies
                     if algo == "ippo":
                         last_vb = agent.get_values_batch(obs_b)
-                    else:
+                        agent.buffer.compute_returns_and_advantages(last_values=last_vb, gamma=cfg.mappo.gamma, gae_lambda=cfg.mappo.gae_lambda)
+                        last_diag = agent.update(kl_stop_threshold=args.kl_stop_threshold)
+                    elif algo in ("mappo", "cppo"):
                         last_vb = agent.get_values_batch(state_b)
-                    agent.buffer.compute_returns_and_advantages(last_value=last_vb, gamma=cfg.mappo.gamma, gae_lambda=cfg.mappo.gae_lambda) if algo == "mappo" else agent.buffer.compute_returns_and_advantages(last_values=last_vb, gamma=cfg.mappo.gamma, gae_lambda=cfg.mappo.gae_lambda)
-                    last_diag = agent.update(kl_stop_threshold=args.kl_stop_threshold)
+                        agent.buffer.compute_returns_and_advantages(last_value=last_vb, gamma=cfg.mappo.gamma, gae_lambda=cfg.mappo.gae_lambda)
+                        last_diag = agent.update(kl_stop_threshold=args.kl_stop_threshold)
+                    elif algo == "maddpg":
+                        agent.noise_std = max(0.05, agent.noise_std * 0.995)
 
                     # Log completed episodes & trigger validation / curriculum / checkpointing
                     for summ in pending_summaries:
                         completed_episodes += 1
                         ep_idx = completed_episodes
-                        if args.val_interval > 0 and (ep_idx == 1 or (ep_idx - last_val_marker) >= args.val_interval or (max_steps_budget is None and ep_idx >= max_eps)):
+                        if args.val_interval > 0 and (ep_idx == start_ep + 1 or (ep_idx - last_val_marker) >= args.val_interval or (max_steps_budget is None and ep_idx >= max_eps)):
                             new_stage_idx, early_stopped = _run_validation(ep_idx, CURRICULUM_STAGES[curr_stage_idx], stage_episodes)
                             last_val_marker = ep_idx
                             if new_stage_idx != curr_stage_idx:
@@ -878,17 +961,19 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                                 f"EV={row['explained_variance']:+.3f} ValCleanSR={last_val_metrics['clean_success']:.2f}"
                             )
                         if ep_idx % args.checkpoint_interval == 0:
-                            agent.save_checkpoint(os.path.join(ckpt_dir, f"ep_{ep_idx}.pt"), extra_metadata={"episode": ep_idx, "total_env_steps": total_env_steps})
-                            agent.save_checkpoint(os.path.join(ckpt_dir, "latest_model.pt"), extra_metadata={"episode": ep_idx, "total_env_steps": total_env_steps})
+                            ckpt_extra = {"episode": ep_idx, "total_env_steps": total_env_steps, "train_state": _build_train_state(ep_idx)}
+                            agent.save_checkpoint(os.path.join(ckpt_dir, f"ep_{ep_idx}.pt"), extra_metadata=ckpt_extra)
+                            agent.save_checkpoint(os.path.join(ckpt_dir, "latest_model.pt"), extra_metadata=ckpt_extra)
+                        if early_stopped or (max_steps_budget is None and completed_episodes >= max_eps):
+                            break
 
                 # Always ensure final validation & checkpoint saved in vectorized mode
-                if completed_episodes == 0:
-                    completed_episodes = 1
-                if last_val_ep != completed_episodes:
+                if last_val_ep != completed_episodes or completed_episodes == 0:
                     _run_validation(completed_episodes, CURRICULUM_STAGES[curr_stage_idx], stage_episodes)
-                agent.save_checkpoint(os.path.join(ckpt_dir, "latest_model.pt"), extra_metadata={"episode": completed_episodes, "total_env_steps": total_env_steps})
+                final_extra = {"episode": completed_episodes, "total_env_steps": total_env_steps, "train_state": _build_train_state(completed_episodes)}
+                agent.save_checkpoint(os.path.join(ckpt_dir, "latest_model.pt"), extra_metadata=final_extra)
                 if not os.path.exists(os.path.join(ckpt_dir, "best_model.pt")):
-                    agent.save_checkpoint(os.path.join(ckpt_dir, "best_model.pt"), extra_metadata={"episode": completed_episodes, "total_env_steps": total_env_steps})
+                    agent.save_checkpoint(os.path.join(ckpt_dir, "best_model.pt"), extra_metadata=final_extra)
             finally:
                 vec_env.close()
 
@@ -959,7 +1044,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--vec_backend", choices=["auto", "sync", "subproc"], default="auto")
     p.add_argument("--rollout_steps", type=int, default=None, help="Per-env horizon before PPO update when num_envs > 1")
     p.add_argument("--rollout_episodes", type=int, default=4)
-    p.add_argument("--batch_size", type=int, default=256)
+    p.add_argument("--batch_size", type=int, default=128)
     p.add_argument("--hidden_dim", type=int, default=128)
     p.add_argument("--critic_hidden_dim", type=int, default=128)
     p.add_argument("--actor_lr", type=float, default=3e-4)
@@ -980,6 +1065,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--reward_mode", choices=["route_independent", "corridor_ablation"], default="route_independent")
     p.add_argument("--reward_sharing", choices=["matched_team", "individual"], default="matched_team")
     p.add_argument("--normalize_values", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--bounded_gaussian", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--curriculum", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--curriculum_schedule", choices=["adaptive", "matched_fixed"], default="adaptive")
     p.add_argument("--stage_override", type=int, default=None, choices=[1, 2, 3, 4, 5, 6])

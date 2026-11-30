@@ -17,7 +17,7 @@ import numpy as np
 from env.geometry import (
     ObstacleTable,
     compile_obstacle_table,
-    obstacle_surface_distance_and_vector_3d,
+    obstacle_outward_normal_3d,
 )
 from models.astar import AStarBaseline
 
@@ -236,6 +236,7 @@ class ORCANavigator:
         obstacle_margin: float = 2.0,
         sensing_radius: float = 25.0,
         v_max: float = 5.0,
+        a_max: float = 2.0,
         delta_t: float = 0.5,
         time_horizon: float = 3.0,
         time_horizon_obs: float = 2.0,
@@ -245,6 +246,7 @@ class ORCANavigator:
         self.obstacle_margin = float(obstacle_margin)
         self.sensing_radius = float(sensing_radius)
         self.v_max = float(v_max)
+        self.a_max = float(a_max)
         self.delta_t = float(delta_t)
         self.time_horizon = max(delta_t, float(time_horizon))
         self.time_horizon_obs = max(delta_t, float(time_horizon_obs))
@@ -272,13 +274,11 @@ class ORCANavigator:
 
         # 1. Static obstacle boundary half-planes within sensing radius
         for obs in self.obs_table.obstacles:
-            d_surf, vec_to_surf = obstacle_surface_distance_and_vector_3d(
+            d_surf, n_out = obstacle_outward_normal_3d(
                 pos, obs, margin=self.obstacle_margin + 0.5
             )
             if d_surf > self.sensing_radius:
                 continue
-            v_norm = float(np.linalg.norm(vec_to_surf))
-            n_out = (-vec_to_surf / v_norm).astype(np.float32) if v_norm > 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
             min_normal_speed = -d_surf * inv_tau_obs if d_surf >= 0.0 else (-d_surf / self.delta_t)
             planes.append((n_out * float(min_normal_speed), n_out))
 
@@ -338,15 +338,17 @@ class ORCANavigator:
                         normal = (normal / n_len).astype(np.float32)
                     u = (float(np.dot(rel_vel, cone_dir)) * cone_dir - rel_vel).astype(np.float32)
             else:
-                inv_step = 1.0 / max(0.1, self.delta_t)
-                w = rel_vel - inv_step * rel_pos
-                w_len = float(np.linalg.norm(w))
-                if w_len > 1e-6:
-                    normal = (w / w_len).astype(np.float32)
-                else:
-                    dist = math.sqrt(max(1e-8, dist_sq))
+                # Non-tunneling outward escape half-plane when already inside combined separation ball
+                dist = math.sqrt(max(1e-8, dist_sq))
+                if dist_sq > 1e-6:
                     normal = (-rel_pos / dist).astype(np.float32)
-                u = ((comb_radius * inv_step - w_len) * normal).astype(np.float32)
+                else:
+                    normal = np.array([1.0 if uav_id < pid else -1.0, 0.0, 0.0], dtype=np.float32)
+                inv_step = 1.0 / max(0.1, self.delta_t)
+                sep_gap = max(0.0, comb_radius - dist)
+                req_sep_speed = (sep_gap + 0.15) * inv_step
+                cur_sep_speed = float(np.dot(rel_vel, normal))
+                u = ((req_sep_speed - cur_sep_speed) * normal).astype(np.float32)
 
             other_stopped = bool(peer_arrived.get(pid, False)) if peer_arrived is not None else False
             share = 1.0 if other_stopped else 0.5
@@ -356,10 +358,30 @@ class ORCANavigator:
         self.total_queries += 1
         v_pref_arr = np.asarray(v_pref, dtype=np.float32)
         if not planes:
-            vn = float(np.linalg.norm(v_pref_arr))
+            v_cmd = v_pref_arr
+            if self.a_max > 0.0:
+                max_dv = float(self.a_max * self.delta_t)
+                dv = v_cmd - vel_arr
+                dv_n = float(np.linalg.norm(dv))
+                if dv_n > max_dv and dv_n > 1e-8:
+                    v_cmd = (vel_arr + dv * (max_dv / dv_n)).astype(np.float32)
+            vn = float(np.linalg.norm(v_cmd))
             if vn > self.v_max and vn > 1e-8:
-                return (v_pref_arr * (self.v_max / vn)).astype(np.float32)
-            return v_pref_arr
+                return (v_cmd * (self.v_max / vn)).astype(np.float32)
+            return v_cmd
+
+        # Prefer kinematically feasible (||dv|| <= a_max * dt) ORCA solution when it satisfies all half-planes & v_max
+        if self.a_max > 0.0:
+            max_dv = float(self.a_max * self.delta_t)
+            dv_planes = [((pi - vel_arr).astype(np.float32), ni) for (pi, ni) in planes]
+            dv_sol, used_lp3_a, hp_a, _ = solve_orca_3d(dv_planes, num_obs_planes, max_dv, (v_pref_arr - vel_arr).astype(np.float32))
+            cand_a = (vel_arr + dv_sol).astype(np.float32)
+            cand_n = float(np.linalg.norm(cand_a))
+            if cand_n > self.v_max and cand_n > 1e-8:
+                cand_a = (cand_a * (self.v_max / cand_n)).astype(np.float32)
+            hp_cand = sum(1 for (pi, ni) in planes if float(np.dot(ni, pi - cand_a)) > 1e-3)
+            if (not used_lp3_a) and hp_a == 0 and hp_cand == 0:
+                return cand_a
 
         v_sol, used_lp3, hp_viols, sp_viol = solve_orca_3d(planes, num_obs_planes, self.v_max, v_pref_arr)
         if used_lp3:
@@ -404,6 +426,7 @@ class AStarORCABaseline(AStarBaseline):
                 obstacle_margin=p_cfg.obstacle_margin,
                 sensing_radius=self.env.cfg.perception.sensing_radius,
                 v_max=p_cfg.v_max,
+                a_max=p_cfg.a_max,
                 delta_t=p_cfg.delta_t,
             )
 

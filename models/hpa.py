@@ -487,7 +487,7 @@ class HierarchicalAStar(AStar3DPlanner):
         bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0),
         grid_res: float = 5.0,
         region_size: float = 25.0,
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
         max_abstract_expansions: int = 20000,
         max_fine_expansions: int = 50000,

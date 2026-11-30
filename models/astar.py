@@ -16,6 +16,7 @@ from env.geometry import (
     compute_min_obstacle_clearance_3d,
     is_point_valid_3d,
     normalize_obstacles,
+    obstacle_outward_normal_3d,
     segment_intersects_any_obstacle_3d,
 )
 from env.observation_builder import PrecomputedPolyline, compute_path_deviation_and_remaining
@@ -24,48 +25,50 @@ from env.safety_filter import SafetyFilter, compute_min_clearance
 class GeometricDetourPlanner:
     """
     Analytical Geometric Waypoint Detour Heuristic.
-    Directly computes a lateral perpendicular bypass waypoint around an intersecting cylinder.
-    Not a graph search algorithm; provided as an analytical baseline.
+    Computes a lateral perpendicular bypass waypoint around intersecting 3D cylinders or spheres.
     """
-    def __init__(self, obstacles: List[Tuple[float, float, float, float]], d_safe: float = 8.0, obstacle_margin: float = 2.0):
-        self.obstacles = obstacles
-        self.d_safe = d_safe
-        self.eff_margin = (d_safe / 2.0) + obstacle_margin
+    def __init__(self, obstacles: List[Any], d_safe: float = 5.0, obstacle_margin: float = 2.0):
+        self.obstacles = list(obstacles)
+        self.norm_obstacles = normalize_obstacles(self.obstacles)
+        self.d_safe = float(d_safe)
+        self.eff_margin = (self.d_safe / 2.0) + float(obstacle_margin)
+        self.last_planning_time_ms: float = 0.0
 
     def plan_path_with_time(self, start: np.ndarray, goal: np.ndarray) -> Tuple[List[np.ndarray], float]:
-        t0 = time.time()
-        steps = 25
+        t0 = time.perf_counter()
+        start_arr = np.asarray(start, dtype=np.float32)
+        goal_arr = np.asarray(goal, dtype=np.float32)
         blocked_obs = None
-        for alpha in np.linspace(0.0, 1.0, steps):
-            pt = (1.0 - alpha) * start + alpha * goal
-            for cx, cy, r, h in self.obstacles:
-                eff_r = r + self.eff_margin
-                if np.linalg.norm(pt[:2] - np.array([cx, cy])) < eff_r and pt[2] <= h:
-                    blocked_obs = (cx, cy, r, h)
-                    break
-            if blocked_obs is not None:
+        for obs in self.norm_obstacles:
+            if segment_intersects_any_obstacle_3d(start_arr, goal_arr, (obs,), margin=self.eff_margin):
+                blocked_obs = obs
                 break
 
         if blocked_obs is None:
-            dt = (time.time() - t0) * 1000.0
+            dt = (time.perf_counter() - t0) * 1000.0
             self.last_planning_time_ms = dt
-            return [start, goal], dt
+            return [start_arr, goal_arr], dt
 
-        cx, cy, r, h = blocked_obs
-        dir_vec = goal[:2] - start[:2]
+        center_pt = np.array([blocked_obs.cx, blocked_obs.cy, start_arr[2]], dtype=np.float32)
+        dir_vec = goal_arr[:2] - start_arr[:2]
         d_len = float(np.linalg.norm(dir_vec))
         if d_len > 1e-4:
             u_dir = dir_vec / d_len
-            n_perp = np.array([-u_dir[1], u_dir[0]])
+            n_perp = np.array([-u_dir[1], u_dir[0]], dtype=np.float32)
         else:
-            n_perp = np.array([0.0, 1.0])
+            n_perp = np.array([0.0, 1.0], dtype=np.float32)
 
-        detour_dist = r + self.eff_margin + 2.0
-        detour_xy = np.array([cx, cy]) + n_perp * detour_dist
-        detour_pt = np.array([detour_xy[0], detour_xy[1], start[2]], dtype=np.float32)
-        dt = (time.time() - t0) * 1000.0
+        detour_dist = float(blocked_obs.radius) + self.eff_margin + 2.0
+        _, n_away = obstacle_outward_normal_3d(center_pt + np.array([n_perp[0], n_perp[1], 0.0], dtype=np.float32) * detour_dist, blocked_obs, margin=0.0)
+        detour_xy = np.array([blocked_obs.cx, blocked_obs.cy], dtype=np.float32) + n_perp * detour_dist
+        detour_z = float(blocked_obs.cz if blocked_obs.kind == "sphere" else start_arr[2])
+        if blocked_obs.kind == "sphere" and np.linalg.norm(n_away) > 1e-4:
+            detour_pt = np.array([blocked_obs.cx, blocked_obs.cy, blocked_obs.cz], dtype=np.float32) + np.array([n_perp[0], n_perp[1], 0.0], dtype=np.float32) * detour_dist
+        else:
+            detour_pt = np.array([detour_xy[0], detour_xy[1], detour_z], dtype=np.float32)
+        dt = (time.perf_counter() - t0) * 1000.0
         self.last_planning_time_ms = dt
-        return [start, detour_pt, goal], dt
+        return [start_arr, detour_pt, goal_arr], dt
 
     def plan_path(self, start: np.ndarray, goal: np.ndarray) -> List[np.ndarray]:
         path, _ = self.plan_path_with_time(start, goal)
@@ -86,9 +89,9 @@ class AStar3DPlanner:
     def __init__(
         self,
         obstacles: List[Any],
-        bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 20.0, 100.0),
-        grid_res: float = 3.0,
-        d_safe: float = 8.0,
+        bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0),
+        grid_res: float = 5.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
         use_grid_cache: bool = True,
     ):
@@ -225,12 +228,14 @@ class AStar3DPlanner:
         if not self.is_point_valid(start) or not self.is_point_valid(goal):
             dt = (time.perf_counter() - t0) * 1000.0
             self.last_planning_time_ms = dt
+            self.last_query_time_ms = dt
             return None, dt, []
 
         # Fast line-of-sight check: ONLY returns straight line if analytical check proves 100% collision-free
         if self.is_segment_valid(start, goal):
             dt = (time.perf_counter() - t0) * 1000.0
             self.last_planning_time_ms = dt
+            self.last_query_time_ms = dt
             return [start, goal], dt, []
 
         lo = np.array([self.bounds[0], self.bounds[2], self.bounds[4]], dtype=np.float32)
@@ -240,6 +245,7 @@ class AStar3DPlanner:
         if s_node is None:
             dt = (time.perf_counter() - t0) * 1000.0
             self.last_planning_time_ms = dt
+            self.last_query_time_ms = dt
             return None, dt, []
 
         g_node = self._snap_valid_node(goal, lo, hi, self.bounds)
@@ -393,10 +399,10 @@ class PurePursuit3DController:
     def __init__(
         self,
         waypoints: List[np.ndarray],
-        v_max: float = 15.0,
-        lookahead_dist: float = 10.0,
-        acceptance_radius: float = 5.0,
-        decel_dist: float = 15.0,
+        v_max: float = 5.0,
+        lookahead_dist: float = 8.0,
+        acceptance_radius: float = 2.0,
+        decel_dist: float = 8.0,
         a_max: float = 2.0,
     ):
         self.waypoints = [np.array(wp, dtype=np.float32) for wp in (waypoints or [])]
@@ -416,7 +422,7 @@ class PurePursuit3DController:
         self.consecutive_stalls = 0
         self.polyline = PrecomputedPolyline(self.waypoints) if len(self.waypoints) >= 2 else None
 
-    def step(self, current_pos: np.ndarray, dt: float = 1.0) -> Tuple[np.ndarray, np.ndarray, int, str]:
+    def step(self, current_pos: np.ndarray, dt: float = 0.5) -> Tuple[np.ndarray, np.ndarray, int, str]:
         """
         Executes one pure pursuit control cycle.
         Returns:
@@ -504,7 +510,7 @@ class AStarBaseline:
         bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0),
         grid_res: float = 5.0,
         region_size: float = 25.0,
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
         planner_type: str = "astar",
     ):
@@ -605,7 +611,8 @@ class AStarBaseline:
             waypoints, _, explored = tight_planner.plan_path_with_details(start, goal)
             abs_exp += int(getattr(tight_planner, "abstract_expansions", 0))
             fine_exp += int(getattr(tight_planner, "fine_expansions", getattr(tight_planner, "last_expansions", 0)))
-            used_fallback = used_fallback or bool(getattr(tight_planner, "used_fallback", False))
+            used_tight_margin = bool(waypoints is not None)
+            used_fallback = bool(used_fallback or used_tight_margin or getattr(tight_planner, "used_fallback", False))
             if waypoints is not None:
                 region_route = list(getattr(tight_planner, "region_route", []))
                 abstract_path = [np.copy(p) for p in getattr(tight_planner, "abstract_path", [])]
@@ -810,14 +817,14 @@ class AStarBaseline:
         target: np.ndarray,
         obstacles: Optional[list] = None,
         bounds: Optional[Tuple[float, float, float, float, float, float]] = None,
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
-        v_max: float = 15.0,
-        delta_t: float = 1.0,
-        reach_tolerance: float = 5.0,
-        max_steps: int = 100,
-        lookahead_dist: float = 10.0,
-        decel_dist: float = 15.0,
+        v_max: float = 5.0,
+        delta_t: float = 0.5,
+        reach_tolerance: float = 2.0,
+        max_steps: int = 160,
+        lookahead_dist: float = 8.0,
+        decel_dist: float = 8.0,
     ) -> Dict[str, Any]:
         """Single-UAV planner + Pure Pursuit diagnostic rollout helper."""
         start = np.asarray(start, dtype=np.float32)
@@ -914,7 +921,7 @@ class HPABaseline(AStarBaseline):
         bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0),
         grid_res: float = 5.0,
         region_size: float = 25.0,
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
     ):
         super().__init__(
@@ -945,15 +952,15 @@ class HybridAStarMAPPONavigator:
         obstacles: Optional[list] = None,
         bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0),
         planner_type: str = "hpa",
-        lookahead: float = 10.0,
+        lookahead: float = 8.0,
         residual_weight: float = 1.0,
-        residual_max_ratio: float = 0.3,
+        residual_max_ratio: float = 0.35,
         apply_terminal_damping: bool = True,
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
-        v_max: float = 15.0,
-        delta_t: float = 1.0,
-        reach_tolerance: float = 5.0,
+        v_max: float = 5.0,
+        delta_t: float = 0.5,
+        reach_tolerance: float = 2.0,
     ):
         self.env = env
         self.mappo_agent = mappo_agent

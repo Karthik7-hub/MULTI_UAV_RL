@@ -217,7 +217,7 @@ class RRTStarBaseline:
         search_radius: float = 24.0,
         max_iters: int = 600,
         goal_sample_rate: float = 0.15,
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
     ):
         self.env = env
@@ -236,6 +236,7 @@ class RRTStarBaseline:
         self.planning_times: Dict[int, float] = {}
         self.replanning_counts: Dict[int, int] = {}
         self.node_expansions: Dict[int, int] = {}
+        self.planning_fallbacks: Dict[int, bool] = {}
         self._last_step_seen: int = -1
 
         if env is not None:
@@ -276,6 +277,7 @@ class RRTStarBaseline:
         self.planning_times = {}
         self.replanning_counts = {}
         self.node_expansions = {}
+        self.planning_fallbacks = {}
         self._last_step_seen = -1
         if self.env is not None:
             self.bounds = tuple(self.env.bounds)
@@ -290,23 +292,27 @@ class RRTStarBaseline:
         goal = self.env.stations[j]
         path, p_time = self.planner.plan_path(pos, goal, seed=self.seed + j + seed_offset)
         exp = int(self.planner.last_expansions)
+        used_tight_margin = False
         if path is None:
             tight = self._build_planner(margin_override=self.obstacle_margin, d_safe_override=0.0)
             path, t2 = tight.plan_path(pos, goal, seed=self.seed + j + 100 + seed_offset)
             p_time += t2
             exp += int(tight.last_expansions)
+            used_tight_margin = bool(path is not None)
 
         p_cfg = self.env.cfg.physics
         pl_cfg = self.env.cfg.planner
         self.cached_paths[j] = path
         self.planning_times[j] = self.planning_times.get(j, 0.0) + p_time
         self.node_expansions[j] = self.node_expansions.get(j, 0) + exp
+        self.planning_fallbacks[j] = bool(self.planning_fallbacks.get(j, False) or used_tight_margin)
         self.controllers[j] = PurePursuit3DController(
             waypoints=path or [],
             v_max=p_cfg.v_max,
             lookahead_dist=pl_cfg.lookahead_dist,
             acceptance_radius=p_cfg.reach_tolerance,
             decel_dist=pl_cfg.decel_dist,
+            a_max=p_cfg.a_max,
         )
 
     def select_actions(self, obs_dict: Dict[int, np.ndarray]) -> Dict[int, np.ndarray]:
@@ -355,12 +361,12 @@ class RRTStarBaseline:
         target: np.ndarray,
         obstacles: Optional[Sequence[Any]] = None,
         bounds: Optional[Tuple[float, float, float, float, float, float]] = None,
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
-        v_max: float = 15.0,
-        delta_t: float = 1.0,
-        reach_tolerance: float = 5.0,
-        max_steps: int = 100,
+        v_max: float = 5.0,
+        delta_t: float = 0.5,
+        reach_tolerance: float = 2.0,
+        max_steps: int = 160,
         seed: int = 42,
     ) -> Dict[str, Any]:
         """Single-UAV RRT* diagnostic rollout helper."""

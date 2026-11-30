@@ -84,6 +84,23 @@ ENV_PRESETS = {
         {"type": "cylinder", "cx": 135.0, "cy": 135.0, "radius": 15.0, "height": 75.0},
         {"type": "sphere", "cx": 155.0, "cy": 90.0, "cz": 50.0, "radius": 16.0},
     ],
+    "heldout_archipelago": [
+        {"type": "cylinder", "cx": 72.0, "cy": 78.0, "radius": 12.0, "height": 82.0},
+        {"type": "sphere", "cx": 128.0, "cy": 78.0, "cz": 42.0, "radius": 15.0},
+        {"type": "cylinder", "cx": 75.0, "cy": 132.0, "radius": 11.0, "height": 76.0},
+        {"type": "sphere", "cx": 130.0, "cy": 130.0, "cz": 52.0, "radius": 16.0},
+        {"type": "cylinder", "cx": 100.0, "cy": 104.0, "radius": 9.0, "height": 58.0},
+        {"type": "cylinder", "cx": 48.0, "cy": 105.0, "radius": 9.5, "height": 68.0},
+        {"type": "cylinder", "cx": 154.0, "cy": 102.0, "radius": 9.5, "height": 70.0},
+    ],
+    "heldout_gauntlet": [
+        {"type": "cylinder", "cx": 82.0, "cy": 58.0, "radius": 11.0, "height": 88.0},
+        {"type": "cylinder", "cx": 82.0, "cy": 100.0, "radius": 10.5, "height": 88.0},
+        {"type": "cylinder", "cx": 82.0, "cy": 142.0, "radius": 11.0, "height": 88.0},
+        {"type": "cylinder", "cx": 124.0, "cy": 79.0, "radius": 11.0, "height": 86.0},
+        {"type": "cylinder", "cx": 124.0, "cy": 121.0, "radius": 11.0, "height": 86.0},
+        {"type": "sphere", "cx": 103.0, "cy": 100.0, "cz": 64.0, "radius": 12.0},
+    ],
 }
 
 
@@ -173,7 +190,7 @@ class NavigationRewardConfig:
 
     reward_profile: str = "minimal"        # 'minimal' or 'shaped'
     reward_mode: str = "route_independent" # 'route_independent' or 'corridor_ablation'
-    reward_sharing: str = "hybrid"         # 'team' or 'hybrid'
+    reward_sharing: str = "matched_team"   # 'matched_team' or 'individual'
 
     w_progress: float = 1.0          # Progress weight per meter toward destination
     w_path_progress: float = 0.5     # Corridor ablation only
@@ -211,7 +228,6 @@ class MAPPOConfig:
     ppo_epochs: int = 5
     batch_size: int = 128
     rollout_episodes: int = 4
-    normalize_rewards: bool = False
     normalize_values: bool = False
     num_episodes: int = 1000
     episode_length: int = 160        # 80.0 s physical budget at delta_t = 0.5 s

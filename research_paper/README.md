@@ -1,3 +1,6 @@
+> [!WARNING]
+> **ARCHIVAL / SUPERSEDED DOCUMENT NOTICE:** This document describes an earlier MEC/offloading or pre-fix version of the codebase and contains unverified or obsolete parameters (e.g., MEC task offloading, 15 m/s speeds, legacy flat observations, or stale empirical claims). The active codebase on eature/multi-uav-navigation-only is **strictly navigation-only** (5.0 m/s, dt = 0.5 s). Refer to docs/NAVIGATION_AUDIT_AND_ARCHITECTURE.md and docs/TARGETED_REGRESSION_FIX_REPORT.md for current documentation.
+
 # Academic Research Paper Package: MULTI_UAV_RL
 
 This directory contains the complete, publication-ready research paper package developed from the `MULTI_UAV_RL` (`research_v2`) repository, formatted strictly in the official IEEE Conference LaTeX template (`IEEEtran` conference mode) and Markdown.

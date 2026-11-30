@@ -30,9 +30,9 @@ class SAPFNavigator:
         k_tangent: float = 45.0,
         k_peer: float = 40.0,
         d_0: float = 25.0,
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
-        v_max: float = 15.0,
+        v_max: float = 5.0,
     ):
         self.obstacles: List[Any] = list(obstacles)
         self.norm_obstacles: Tuple[NormalizedObstacle, ...] = normalize_obstacles(self.obstacles)
@@ -65,7 +65,8 @@ class SAPFNavigator:
         d_goal = float(np.linalg.norm(vec_goal))
         if d_goal > 1e-4:
             u_goal = vec_goal / d_goal
-            scale_att = float(np.clip((d_goal - 2.0) / 10.0, 0.0, 1.0))
+            # Maintain non-vanishing attraction through reach_tolerance (avoid asymptotic Zeno stall > 2.0 m)
+            scale_att = float(np.clip(d_goal / 5.0, 0.25, 1.0))
             f_att = self.k_att * u_goal * min(d_goal, 12.0) * scale_att
         else:
             f_att = np.zeros(3, dtype=np.float32)
@@ -138,10 +139,11 @@ class SAPFBaseline:
         k_att: float = 1.2,
         k_rep: float = 80.0,
         k_tangent: float = 45.0,
+        k_peer: float = 40.0,
         d_0: float = 25.0,
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
-        v_max: float = 15.0,
+        v_max: float = 5.0,
         bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0),
     ):
         self.env = env
@@ -149,6 +151,7 @@ class SAPFBaseline:
         self.k_att = float(k_att)
         self.k_rep = float(k_rep)
         self.k_tangent = float(k_tangent)
+        self.k_peer = float(k_peer)
         self.d_0 = float(d_0)
         self.d_safe = float(d_safe)
         self.obstacle_margin = float(obstacle_margin)
@@ -168,6 +171,7 @@ class SAPFBaseline:
             k_att=self.k_att,
             k_rep=self.k_rep,
             k_tangent=self.k_tangent,
+            k_peer=self.k_peer,
             d_0=self.d_0,
             d_safe=self.d_safe,
             obstacle_margin=self.obstacle_margin,
@@ -233,12 +237,12 @@ class SAPFBaseline:
         target: np.ndarray,
         obstacles: Optional[Sequence[Any]] = None,
         bounds: Optional[Tuple[float, float, float, float, float, float]] = None,
-        d_safe: float = 8.0,
+        d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
-        v_max: float = 15.0,
-        delta_t: float = 1.0,
-        reach_tolerance: float = 5.0,
-        max_steps: int = 100,
+        v_max: float = 5.0,
+        delta_t: float = 0.5,
+        reach_tolerance: float = 2.0,
+        max_steps: int = 160,
     ) -> Dict[str, Any]:
         """Single-UAV SAPF rollout helper (for diagnostic unit verification)."""
         start = np.asarray(start, dtype=np.float32)

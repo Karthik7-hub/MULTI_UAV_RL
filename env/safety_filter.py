@@ -61,6 +61,7 @@ class SafetyFilter:
         self.x_min, self.x_max, self.y_min, self.y_max, self.z_min, self.z_max = self.bounds
         self.last_stats: Dict[str, Any] = {
             "interventions": 0,
+            "per_uav_interventions": {},
             "proposed_collisions": 0,
             "proposed_obstacle_collisions": 0,
             "proposed_peer_collisions": 0,
@@ -76,6 +77,9 @@ class SafetyFilter:
             "actual_collisions": 0,
             "actual_obstacle_collisions": 0,
             "actual_peer_collisions": 0,
+            "collided_uav_ids": {},
+            "per_uav_obstacle_collisions": {},
+            "per_uav_peer_collisions": {},
             "min_obstacle_clearance": 50.0,
             "min_inter_uav_separation": 100.0,
             "velocity_limit_violations": 0,
@@ -221,8 +225,11 @@ class SafetyFilter:
         peer_margin_viols = 0
         phys_peer_cols = 0
         tol_margin = max(0.0, self.obstacle_margin - 1e-2)
+        collided_uav_ids: Dict[int, bool] = {j: False for j in uav_ids}
+        per_uav_obs_cols: Dict[int, int] = {j: 0 for j in uav_ids}
+        per_uav_peer_cols: Dict[int, int] = {j: 0 for j in uav_ids}
 
-        min_obs_clear = 50.0
+        min_obs_clear = float("inf") if self.obs_table.count > 0 else 50.0
         for j in uav_ids:
             p0 = np.asarray(start_positions[j], dtype=np.float32)
             pf = np.asarray(final_positions[j], dtype=np.float32)
@@ -237,13 +244,17 @@ class SafetyFilter:
                 phys_obs_cols += 1
             if oob or segment_intersects_any_obstacle_3d(p0, pf, self.obs_table, margin=tol_margin):
                 obs_margin_viols += 1
+                per_uav_obs_cols[j] += 1
+                collided_uav_ids[j] = True
 
             c_seg = segment_min_obstacle_clearance_3d(p0, pf, self.obs_table, margin=0.0, default_if_empty=50.0)
             if c_seg < min_obs_clear:
                 min_obs_clear = c_seg
+        if min_obs_clear == float("inf"):
+            min_obs_clear = 50.0
 
-        min_peer_sep = 100.0
         n_uavs = len(uav_ids)
+        min_peer_sep = float("inf") if n_uavs >= 2 else 100.0
         for idx_a in range(n_uavs):
             ja = uav_ids[idx_a]
             p0a, pfa = start_positions[ja], final_positions[ja]
@@ -254,8 +265,14 @@ class SafetyFilter:
                     min_peer_sep = d_seg
                 if d_seg < max(0.0, self.d_safe - 1e-2):
                     peer_margin_viols += 1
+                    per_uav_peer_cols[ja] += 1
+                    per_uav_peer_cols[jb] += 1
+                    collided_uav_ids[ja] = True
+                    collided_uav_ids[jb] = True
                 if d_seg < max(0.0, self.physical_peer_diam - 1e-2):
                     phys_peer_cols += 1
+        if min_peer_sep == float("inf"):
+            min_peer_sep = 100.0
 
         vel_viols = 0
         acc_viols = 0
@@ -301,6 +318,9 @@ class SafetyFilter:
             "actual_obstacle_collisions": obs_margin_viols,
             "actual_peer_collisions": peer_margin_viols,
             "actual_collisions": actual_cols,
+            "collided_uav_ids": collided_uav_ids,
+            "per_uav_obstacle_collisions": per_uav_obs_cols,
+            "per_uav_peer_collisions": per_uav_peer_cols,
             "prevented_obstacle_collisions": prev_obs,
             "prevented_peer_collisions": prev_peer,
             "prevented_collisions": prev_obs + prev_peer,
@@ -314,6 +334,57 @@ class SafetyFilter:
             "kinematic_limits_verified": bool(vel_viols == 0 and acc_viols == 0),
             "safety_filter_verified": bool(actual_cols == 0 and phys_cols == 0),
         }
+
+    @staticmethod
+    def _project_velocity_kinematic(
+        v_target: np.ndarray,
+        v_prev: Optional[np.ndarray],
+        v_max: Optional[float],
+        a_max: Optional[float],
+        delta_t: float,
+    ) -> np.ndarray:
+        """Projects v_target onto convex intersection {||v|| <= v_max} cap {||v - v_prev|| <= a_max * dt}."""
+        v = np.asarray(v_target, dtype=np.float32).copy()
+        max_dv = (float(a_max) * delta_t) if (a_max is not None and v_prev is not None) else None
+        for _ in range(4):
+            if max_dv is not None and v_prev is not None:
+                dv = v - v_prev
+                dv_norm = float(np.linalg.norm(dv))
+                if dv_norm > max_dv and dv_norm > 1e-8:
+                    v = v_prev + dv * (max_dv / dv_norm)
+            if v_max is not None:
+                sp = float(np.linalg.norm(v))
+                if sp > float(v_max) and sp > 1e-8:
+                    v = v * (float(v_max) / sp)
+        return v.astype(np.float32)
+
+    def _segment_safe_for_uav(
+        self,
+        j: int,
+        p0: np.ndarray,
+        p1: np.ndarray,
+        uav_ids: List[int],
+        current_positions: Dict[int, np.ndarray],
+        filtered_positions: Dict[int, np.ndarray],
+    ) -> bool:
+        if (
+            p1[0] < self.x_min or p1[0] > self.x_max
+            or p1[1] < self.y_min or p1[1] > self.y_max
+            or p1[2] < self.z_min or p1[2] > self.z_max
+        ):
+            return False
+        tol_margin = max(0.0, self.obstacle_margin - 1e-2)
+        if self.obs_table.count > 0 and segment_intersects_any_obstacle_3d(p0, p1, self.obs_table, margin=tol_margin):
+            return False
+        for k in uav_ids:
+            if k == j:
+                continue
+            collides, _ = self._relative_trajectory_collision(
+                p0, p1, current_positions[k], filtered_positions[k], max(0.0, self.d_safe - 1e-2)
+            )
+            if collides:
+                return False
+        return True
 
     def filter_trajectories(
         self,
@@ -331,6 +402,7 @@ class SafetyFilter:
             j: np.asarray(proposed_positions[j], dtype=np.float32).copy() for j in uav_ids
         }
         interventions = 0
+        uav_intervened: Dict[int, bool] = {j: False for j in uav_ids}
         proposed_obs_cols = 0
         proposed_peer_cols = 0
 
@@ -371,6 +443,7 @@ class SafetyFilter:
                                 )
                             if hit:
                                 interventions += 1
+                                uav_intervened[j] = True
                                 any_obs_interv = True
                                 p_safe = self._project_from_obstacle(p0, p1, obs, t_entry)
                                 filtered[j] = p_safe
@@ -379,9 +452,13 @@ class SafetyFilter:
                         break
 
             for j in uav_ids:
-                filtered[j][0] = min(max(filtered[j][0], self.x_min), self.x_max)
-                filtered[j][1] = min(max(filtered[j][1], self.y_min), self.y_max)
-                filtered[j][2] = min(max(filtered[j][2], self.z_min), self.z_max)
+                cx = min(max(filtered[j][0], self.x_min), self.x_max)
+                cy = min(max(filtered[j][1], self.y_min), self.y_max)
+                cz = min(max(filtered[j][2], self.z_min), self.z_max)
+                if abs(cx - filtered[j][0]) > 1e-4 or abs(cy - filtered[j][1]) > 1e-4 or abs(cz - filtered[j][2]) > 1e-4:
+                    interventions += 1
+                    uav_intervened[j] = True
+                filtered[j][0], filtered[j][1], filtered[j][2] = cx, cy, cz
 
             for _ in range(3):
                 any_peer_interv = False
@@ -399,6 +476,8 @@ class SafetyFilter:
                         if not collides:
                             continue
                         interventions += 1
+                        uav_intervened[ja] = True
+                        uav_intervened[jb] = True
                         any_peer_interv = True
                         initial_sep = float(np.linalg.norm(current_positions[ja] - current_positions[jb]))
                         if initial_sep >= self.d_safe - 1e-6:
@@ -424,10 +503,41 @@ class SafetyFilter:
                 if not any_peer_interv:
                     break
 
-        for j in uav_ids:
-            filtered[j][0] = min(max(filtered[j][0], self.x_min), self.x_max)
-            filtered[j][1] = min(max(filtered[j][1], self.y_min), self.y_max)
-            filtered[j][2] = min(max(filtered[j][2], self.z_min), self.z_max)
+            for j in uav_ids:
+                cx = min(max(filtered[j][0], self.x_min), self.x_max)
+                cy = min(max(filtered[j][1], self.y_min), self.y_max)
+                cz = min(max(filtered[j][2], self.z_min), self.z_max)
+                if abs(cx - filtered[j][0]) > 1e-4 or abs(cy - filtered[j][1]) > 1e-4 or abs(cz - filtered[j][2]) > 1e-4:
+                    uav_intervened[j] = True
+                filtered[j][0], filtered[j][1], filtered[j][2] = cx, cy, cz
+
+            # Post-projection kinematic regularization: keep all executed displacements
+            # within (v_max, a_max) whenever a kinematically feasible safe trajectory exists.
+            if delta_t is not None and delta_t > 1e-6 and (v_max is not None or a_max is not None):
+                dt = float(delta_t)
+                for j in uav_ids:
+                    p0 = np.asarray(current_positions[j], dtype=np.float32)
+                    p1 = filtered[j]
+                    v_tgt = ((p1 - p0) / dt).astype(np.float32)
+                    sp = float(np.linalg.norm(v_tgt))
+                    pv = None if prev_velocities is None else prev_velocities.get(j)
+                    acc = float(np.linalg.norm((v_tgt - pv) / dt)) if pv is not None else 0.0
+                    needs_v = (v_max is not None and sp > float(v_max) + 1e-4)
+                    needs_a = (a_max is not None and pv is not None and acc > float(a_max) + 1e-4)
+                    if not (needs_v or needs_a):
+                        continue
+
+                    v_kin = self._project_velocity_kinematic(v_tgt, pv, v_max, a_max, dt)
+                    p_kin = (p0 + v_kin * dt).astype(np.float32)
+                    if self._segment_safe_for_uav(j, p0, p_kin, uav_ids, current_positions, filtered):
+                        filtered[j] = p_kin
+                    elif pv is not None:
+                        # Try smooth tangential/decelerating steer within a_max toward proposed_positions[j]
+                        v_prop = ((np.asarray(proposed_positions[j], dtype=np.float32) - p0) / dt).astype(np.float32)
+                        v_prop_kin = self._project_velocity_kinematic(v_prop, pv, v_max, a_max, dt)
+                        p_prop_kin = (p0 + v_prop_kin * dt).astype(np.float32)
+                        if self._segment_safe_for_uav(j, p0, p_prop_kin, uav_ids, current_positions, filtered):
+                            filtered[j] = p_prop_kin
 
         final_check = self.verify_final_positions(
             filtered,
@@ -442,6 +552,7 @@ class SafetyFilter:
         )
         self.last_stats = {
             "interventions": interventions,
+            "per_uav_interventions": uav_intervened,
             "proposed_obstacle_collisions": proposed_obs_cols,
             "proposed_peer_collisions": proposed_peer_cols,
             "proposed_collisions": proposed_obs_cols + proposed_peer_cols,

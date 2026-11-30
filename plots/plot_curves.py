@@ -6,7 +6,7 @@ Zero hardcoded metrics, zero MEC/offloading curves.
 """
 
 import os
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 import matplotlib
@@ -34,9 +34,23 @@ def _rolling_mean(series: pd.Series, window: int = 20) -> pd.Series:
     return series.rolling(window=w, min_periods=1).mean()
 
 
-def plot_aerodynamic_power_curve(aero: Optional[AerodynamicsModel], save_path: str) -> str:
+def _save_fig_outputs(fig: Any, save_path: str, save_pdf: bool = False) -> None:
+    out_dir = os.path.dirname(save_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    fig.savefig(save_path, bbox_inches="tight")
+    if save_pdf:
+        base, _ = os.path.splitext(save_path)
+        fig.savefig(base + ".pdf", bbox_inches="tight")
+
+
+def plot_aerodynamic_power_curve(
+    aero: Optional[AerodynamicsModel],
+    save_path: str,
+    save_pdf: bool = False,
+) -> str:
     """Plots Zeng et al. (2019) rotary-wing propulsion power & transport efficiency vs airspeed."""
-    aero = aero or AerodynamicsModel()
+    aero = aero or AerodynamicsModel(v_max=5.0)
     vs = np.linspace(0.0, aero.v_max, 200)
     powers = np.array([aero.power(float(v)) for v in vs])
     cost_per_m = np.where(vs > 0.5, powers / np.maximum(0.5, vs), np.nan)
@@ -45,7 +59,7 @@ def plot_aerodynamic_power_curve(aero: Optional[AerodynamicsModel], save_path: s
     axes[0].plot(vs, powers, color="#0284c7", linewidth=2.4)
     axes[0].set_xlabel("Horizontal / 3D Airspeed V (m/s)")
     axes[0].set_ylabel("Propulsion Power P(V) (Watts)")
-    axes[0].set_title("Rotary-Wing Propulsion Power vs Speed (Zeng et al., 2019)")
+    axes[0].set_title(f"Rotary-Wing Propulsion Power vs Speed (0..{aero.v_max:.1f} m/s)")
     axes[0].grid(True)
 
     axes[1].plot(vs, cost_per_m, color="#10b981", linewidth=2.4)
@@ -55,8 +69,7 @@ def plot_aerodynamic_power_curve(aero: Optional[AerodynamicsModel], save_path: s
     axes[1].grid(True)
 
     fig.tight_layout()
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    fig.savefig(save_path, bbox_inches="tight")
+    _save_fig_outputs(fig, save_path, save_pdf=save_pdf)
     plt.close(fig)
     return save_path
 
@@ -65,6 +78,7 @@ def plot_training_convergence(
     csv_map: Dict[str, str],
     save_path: str,
     rolling_window: int = 20,
+    save_pdf: bool = False,
 ) -> Optional[str]:
     """Plots training reward, fleet success %, collisions, and PPO/Critic health from real CSVs."""
     valid_dfs: Dict[str, pd.DataFrame] = {}
@@ -128,13 +142,17 @@ def plot_training_convergence(
     ax_ev.legend(fontsize=8)
 
     fig.tight_layout()
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    fig.savefig(save_path, bbox_inches="tight")
+    _save_fig_outputs(fig, save_path, save_pdf=save_pdf)
     plt.close(fig)
     return save_path
 
 
-def plot_reward_decomposition(csv_path: str, save_path: str, rolling_window: int = 20) -> Optional[str]:
+def plot_reward_decomposition(
+    csv_path: str,
+    save_path: str,
+    rolling_window: int = 20,
+    save_pdf: bool = False,
+) -> Optional[str]:
     """Plots individual normalized navigation reward components from a single training CSV."""
     if not csv_path or not os.path.exists(csv_path):
         return None
@@ -161,13 +179,16 @@ def plot_reward_decomposition(csv_path: str, save_path: str, rolling_window: int
     ax.legend(ncol=3, fontsize=8.5, loc="best")
 
     fig.tight_layout()
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    fig.savefig(save_path, bbox_inches="tight")
+    _save_fig_outputs(fig, save_path, save_pdf=save_pdf)
     plt.close(fig)
     return save_path
 
 
-def plot_multi_method_benchmark(summary_csv: str, save_path: str) -> Optional[str]:
+def plot_multi_method_benchmark(
+    summary_csv: str,
+    save_path: str,
+    save_pdf: bool = False,
+) -> Optional[str]:
     """Plots comparative multi-method benchmark metrics (Mean +- 95% CI) from benchmark_summary.csv."""
     if not summary_csv or not os.path.exists(summary_csv):
         return None
@@ -196,13 +217,16 @@ def plot_multi_method_benchmark(summary_csv: str, save_path: str) -> Optional[st
     _errbar(axes[1, 1], "executed_path_length_m", "Executed Fleet Path Length (Mean ± 95% CI)", "Path Length (m)")
 
     fig.tight_layout()
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    fig.savefig(save_path, bbox_inches="tight")
+    _save_fig_outputs(fig, save_path, save_pdf=save_pdf)
     plt.close(fig)
     return save_path
 
 
-def plot_multi_scenario_comparison(multi_csv: str, save_path: str) -> Optional[str]:
+def plot_multi_scenario_comparison(
+    multi_csv: str,
+    save_path: str,
+    save_pdf: bool = False,
+) -> Optional[str]:
     """Plots planner/method scaling across 3D obstacle scenarios from multi_scenario_summary.csv."""
     if not multi_csv or not os.path.exists(multi_csv):
         return None
@@ -240,7 +264,103 @@ def plot_multi_scenario_comparison(multi_csv: str, save_path: str) -> Optional[s
     axes[1].set_ylabel("Planning Time per Episode (ms)")
 
     fig.tight_layout()
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    fig.savefig(save_path, bbox_inches="tight")
+    _save_fig_outputs(fig, save_path, save_pdf=save_pdf)
+    plt.close(fig)
+    return save_path
+
+
+def plot_multi_seed_convergence(
+    seed_csv_groups: Dict[str, List[str]],
+    save_path: str,
+    rolling_window: int = 20,
+    save_pdf: bool = False,
+) -> Optional[str]:
+    """Plots Mean +- 95% CI training curves across multiple seeds per method group."""
+    valid_groups: Dict[str, List[pd.DataFrame]] = {}
+    for label, paths in seed_csv_groups.items():
+        dfs = []
+        for p in paths:
+            if p and os.path.exists(p):
+                df = pd.read_csv(p)
+                if len(df) > 0:
+                    dfs.append(df)
+        if dfs:
+            valid_groups[label] = dfs
+    if not valid_groups:
+        return None
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.2), dpi=220)
+    for idx, (label, dfs) in enumerate(valid_groups.items()):
+        c = PALETTE[idx % len(PALETTE)]
+        min_len = min(len(d) for d in dfs)
+        x = dfs[0]["episode"].iloc[:min_len].to_numpy()
+        rew_mat = np.stack([_rolling_mean(d["episode_reward"].iloc[:min_len], rolling_window).to_numpy() for d in dfs], axis=0)
+        suc_mat = np.stack([_rolling_mean(d["fleet_success"].iloc[:min_len] * 100.0, rolling_window).to_numpy() for d in dfs], axis=0)
+        for ax, mat in ((axes[0], rew_mat), (axes[1], suc_mat)):
+            mean_v = mat.mean(axis=0)
+            ax.plot(x, mean_v, color=c, linewidth=2.2, label=f"{label} (n={len(dfs)})")
+            if len(dfs) >= 2:
+                ci_v = 1.96 * mat.std(axis=0, ddof=1) / np.sqrt(len(dfs))
+                ax.fill_between(x, mean_v - ci_v, mean_v + ci_v, color=c, alpha=0.18)
+
+    axes[0].set_title(f"Multi-Seed Episode Return (Mean ± 95% CI, MA-{rolling_window})")
+    axes[0].set_xlabel("Episode")
+    axes[0].set_ylabel("Total Return")
+    axes[0].grid(True)
+    axes[0].legend(fontsize=8.5)
+
+    axes[1].set_title("Multi-Seed Clean Fleet Success (%)")
+    axes[1].set_xlabel("Episode")
+    axes[1].set_ylabel("Fleet Success (%)")
+    axes[1].set_ylim(-5, 108)
+    axes[1].grid(True)
+    axes[1].legend(fontsize=8.5)
+
+    fig.tight_layout()
+    _save_fig_outputs(fig, save_path, save_pdf=save_pdf)
+    plt.close(fig)
+    return save_path
+
+
+def plot_pareto_navigation_fronts(
+    summary_csv: str,
+    save_path: str,
+    save_pdf: bool = False,
+) -> Optional[str]:
+    """Plots Navigation Efficiency Pareto Fronts: Success vs Energy and SPL vs Planning Latency."""
+    if not summary_csv or not os.path.exists(summary_csv):
+        return None
+    df = pd.read_csv(summary_csv)
+    if len(df) == 0:
+        return None
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.2), dpi=220)
+    for idx, row in df.iterrows():
+        c = PALETTE[int(idx) % len(PALETTE)]
+        lbl = str(row.get("label", row.get("method", f"m{idx}")))
+        sr = float(row.get("fleet_success_pct_mean", 0.0) or 0.0)
+        energy_kj = float(row.get("fleet_propulsion_energy_j_mean", 0.0) or 0.0) / 1000.0
+        spl = float(row.get("spl_mean", 0.0) or 0.0)
+        query_ms = float(row.get("cached_query_time_ms_mean", 0.0) or 0.0)
+
+        axes[0].scatter([energy_kj], [sr], color=c, s=90, label=lbl, zorder=3)
+        axes[0].annotate(lbl[:16], (energy_kj, sr), textcoords="offset points", xytext=(5, 4), fontsize=7.5)
+        axes[1].scatter([query_ms], [spl], color=c, s=90, label=lbl, zorder=3)
+        axes[1].annotate(lbl[:16], (query_ms, spl), textcoords="offset points", xytext=(5, 4), fontsize=7.5)
+
+    axes[0].set_title("Pareto Tradeoff: Fleet Success vs Propulsion Energy")
+    axes[0].set_xlabel("Mean Fleet Propulsion Energy (kJ)")
+    axes[0].set_ylabel("Clean Fleet Success (%)")
+    axes[0].set_ylim(-5, 108)
+    axes[0].grid(True)
+
+    axes[1].set_title("Navigation Efficiency: SPL vs Planning Query Latency")
+    axes[1].set_xlabel("Mean Cached Query Time (ms)")
+    axes[1].set_ylabel("SPL (Success weighted by Path Length)")
+    axes[1].set_ylim(-0.05, 1.08)
+    axes[1].grid(True)
+
+    fig.tight_layout()
+    _save_fig_outputs(fig, save_path, save_pdf=save_pdf)
     plt.close(fig)
     return save_path

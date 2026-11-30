@@ -1,3 +1,6 @@
+> [!WARNING]
+> **ARCHIVAL / SUPERSEDED DOCUMENT NOTICE:** This document describes an earlier MEC/offloading or pre-fix version of the codebase and contains unverified or obsolete parameters (e.g., MEC task offloading, 15 m/s speeds, legacy flat observations, or stale empirical claims). The active codebase on eature/multi-uav-navigation-only is **strictly navigation-only** (5.0 m/s, dt = 0.5 s). Refer to docs/NAVIGATION_AUDIT_AND_ARCHITECTURE.md and docs/TARGETED_REGRESSION_FIX_REPORT.md for current documentation.
+
 # Standardized Scientific Evaluation Protocol for Multi-UAV 3D Path-Planning & MEC Offloading
 
 **Document Version:** 2.0 (Phase 2 Post-Forensic Audit Standard)  
