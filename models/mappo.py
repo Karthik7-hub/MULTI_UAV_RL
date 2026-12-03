@@ -117,7 +117,10 @@ class ActorNetwork(nn.Module):
         self.move_backbone = nn.Sequential(*layers)
         self.move_mean_head = nn.Linear(self.hidden_dim, 3)
 
-        init_log_std = -0.8 if policy_variant in ("astar_residual", "hpa_residual") else -0.5
+        if self.bounded_gaussian:
+            init_log_std = -0.5 if policy_variant in ("astar_residual", "hpa_residual") else -0.4
+        else:
+            init_log_std = -1.3 if policy_variant in ("astar_residual", "hpa_residual") else -0.5
         self.move_log_std = nn.Parameter(torch.full((3,), init_log_std))
 
         for m in self.move_backbone:

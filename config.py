@@ -202,8 +202,11 @@ class NavigationRewardConfig:
 
     # Progressive shaping additions (used only when reward_profile == 'shaped')
     w_intervention: float = -0.75
-    w_near_obstacle: float = -0.30
-    w_near_peer: float = -0.30
+    w_near_obstacle: float = -0.60
+    w_near_peer: float = -0.80
+    w_peer_cpa: float = -1.20
+    w_residual_idle: float = -0.35
+    w_residual_conflict: float = -0.02
     w_boundary: float = -0.30
     w_energy: float = -0.001
     w_smoothness: float = -0.15

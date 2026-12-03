@@ -234,9 +234,14 @@ class RRTStarBaseline:
         self.controllers: Dict[int, PurePursuit3DController] = {}
         self.cached_paths: Dict[int, Optional[List[np.ndarray]]] = {}
         self.planning_times: Dict[int, float] = {}
+        self.cached_query_times_ms: Dict[int, float] = {}
+        self.replanning_times_ms: Dict[int, float] = {}
         self.replanning_counts: Dict[int, int] = {}
         self.node_expansions: Dict[int, int] = {}
         self.planning_fallbacks: Dict[int, bool] = {}
+        self.last_step_replan_ms: float = 0.0
+        self._initialized: bool = False
+        self._init_signature: Any = None
         self._last_step_seen: int = -1
 
         if env is not None:
@@ -270,22 +275,46 @@ class RRTStarBaseline:
             obstacle_margin=self.env.cfg.physics.obstacle_margin if (self.env is not None and margin_override is None) else (self.obstacle_margin if margin_override is None else float(margin_override)),
         )
 
-    def reset(self, seed: int = 42) -> None:
-        self.seed = int(seed)
+    def _current_signature(self) -> Any:
+        if self.env is None:
+            return None
+        starts = tuple(tuple(round(float(x), 3) for x in self.env.positions[j]) for j in range(self.env.num_uavs))
+        goals = tuple(tuple(round(float(x), 3) for x in self.env.stations[j]) for j in range(self.env.num_uavs))
+        obs = tuple(
+            tuple(sorted((str(k), str(v)) for k, v in o.items())) if isinstance(o, dict) else tuple(float(x) for x in o)
+            for o in getattr(self.env, "active_obstacles", [])
+        )
+        return (self.env.bounds, starts, goals, obs)
+
+    def reset(self, seed: Optional[int] = None) -> None:
+        if seed is not None:
+            self.seed = int(seed)
         self.controllers = {}
         self.cached_paths = {}
         self.planning_times = {}
+        self.cached_query_times_ms = {}
+        self.replanning_times_ms = {}
         self.replanning_counts = {}
         self.node_expansions = {}
         self.planning_fallbacks = {}
+        self.last_step_replan_ms = 0.0
+        self._initialized = False
+        self._init_signature = None
         self._last_step_seen = -1
         if self.env is not None:
             self.bounds = tuple(self.env.bounds)
             self.d_safe = float(self.env.cfg.physics.d_safe)
             self.obstacle_margin = float(self.env.cfg.physics.obstacle_margin)
             self.planner = self._build_planner()
+            for j in range(self.env.num_uavs):
+                self.replanning_counts[j] = 0
+                self.replanning_times_ms[j] = 0.0
+                self._plan_uav(j, is_initial=True)
+            self._initialized = True
+            self._init_signature = self._current_signature()
+            self._last_step_seen = self.env.current_step
 
-    def _plan_uav(self, j: int, seed_offset: int = 0) -> None:
+    def _plan_uav(self, j: int, seed_offset: int = 0, is_initial: bool = False) -> float:
         if self.planner is None:
             self.planner = self._build_planner()
         pos = self.env.positions[j]
@@ -304,6 +333,10 @@ class RRTStarBaseline:
         pl_cfg = self.env.cfg.planner
         self.cached_paths[j] = path
         self.planning_times[j] = self.planning_times.get(j, 0.0) + p_time
+        if is_initial:
+            self.cached_query_times_ms[j] = float(p_time)
+        else:
+            self.replanning_times_ms[j] = self.replanning_times_ms.get(j, 0.0) + float(p_time)
         self.node_expansions[j] = self.node_expansions.get(j, 0) + exp
         self.planning_fallbacks[j] = bool(self.planning_fallbacks.get(j, False) or used_tight_margin)
         self.controllers[j] = PurePursuit3DController(
@@ -314,9 +347,16 @@ class RRTStarBaseline:
             decel_dist=pl_cfg.decel_dist,
             a_max=p_cfg.a_max,
         )
+        return float(p_time)
 
     def select_actions(self, obs_dict: Dict[int, np.ndarray]) -> Dict[int, np.ndarray]:
-        if self.env.current_step < self._last_step_seen or self.planner is None:
+        self.last_step_replan_ms = 0.0
+        if (
+            not self._initialized
+            or self.env.current_step < self._last_step_seen
+            or self.planner is None
+            or (self.env.current_step == 0 and self._current_signature() != self._init_signature)
+        ):
             self.reset(self.seed)
         self._last_step_seen = self.env.current_step
 
@@ -327,7 +367,8 @@ class RRTStarBaseline:
         for j in range(self.env.num_uavs):
             if j not in self.controllers:
                 self.replanning_counts[j] = 0
-                self._plan_uav(j)
+                self.replanning_times_ms[j] = 0.0
+                self._plan_uav(j, is_initial=True)
 
             pos = self.env.positions[j]
             goal = self.env.stations[j]
@@ -342,7 +383,7 @@ class RRTStarBaseline:
                 dev_m, _ = compute_path_deviation_and_remaining(pos, ctrl.waypoints, ctrl.active_wp_idx)
                 if dev_m > pl_cfg.replan_deviation_threshold or ctrl.consecutive_stalls >= pl_cfg.stall_steps_threshold:
                     self.replanning_counts[j] += 1
-                    self._plan_uav(j, seed_offset=self.replanning_counts[j] * 17)
+                    self.last_step_replan_ms += self._plan_uav(j, seed_offset=self.replanning_counts[j] * 17, is_initial=False)
                     ctrl = self.controllers[j]
 
             if len(ctrl.waypoints) < 2:

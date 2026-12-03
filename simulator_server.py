@@ -30,11 +30,12 @@ def api_presets():
             "num_obstacles": len(obs_list),
             "obstacles": obs_list,
         }
+    model_status = engine.get_model_status()
     return jsonify({
         "presets": presets_info,
         "planners": PLANNER_LABELS,
-        "checkpoints": discover_nav_checkpoints(),
-        "model_status": engine.get_model_status(),
+        "checkpoints": model_status.get("checkpoints", []),
+        "model_status": model_status,
     })
 
 
@@ -47,7 +48,10 @@ def api_model_status():
 def api_world():
     preset = request.args.get("preset", "benchmark")
     diag = request.args.get("diagnostic_single_uav", "false").lower() == "true"
-    return jsonify(engine.get_world_state(preset=preset, diagnostic_single_uav=diag))
+    scenario_mode = request.args.get("scenario_mode", "default")
+    num_uavs = int(request.args.get("num_uavs", "4") or 4)
+    seed = int(request.args.get("seed", "42") or 42)
+    return jsonify(engine.get_world_state(preset=preset, diagnostic_single_uav=diag, scenario_mode=scenario_mode, num_uavs=num_uavs, seed=seed))
 
 
 @app.route("/api/random_endpoints", methods=["GET", "POST"])

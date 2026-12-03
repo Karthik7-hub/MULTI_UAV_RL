@@ -513,6 +513,7 @@ class AStarBaseline:
         d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
         planner_type: str = "astar",
+        defer_initial_plan: bool = False,
     ):
         self.env = env
         self.planner_type = str(planner_type).lower()
@@ -553,9 +554,9 @@ class AStarBaseline:
         self._init_signature: Optional[Tuple[Any, ...]] = None
         self._last_step_seen = -1
 
-        if env is not None:
+        if env is not None and not defer_initial_plan:
             self.reset()
-        else:
+        elif env is None:
             self.planner = self._build_planner(self.raw_obs)
 
     def _current_signature(self) -> Tuple[Any, ...]:
@@ -678,6 +679,8 @@ class AStarBaseline:
         self.active_wp_indices = {}
         self.tracker_statuses = {}
         self._prev_positions = {}
+        self.last_step_replan_ms: float = 0.0
+        self.last_tracker_time_ms: float = 0.0
 
         for j in range(self.env.num_uavs):
             res = self._plan_single_uav(obs_list, self.env.positions[j], self.env.stations[j])
@@ -758,6 +761,7 @@ class AStarBaseline:
         res = self._plan_single_uav(obs_list, pos, self.env.stations[j])
         self.replanning_counts[j] += 1
         self.replanning_times_ms[j] += res["planning_time_ms"]
+        self.last_step_replan_ms += float(res["planning_time_ms"])
         self.planning_times_ms[j] += res["planning_time_ms"]
         self.planning_times[j] = self.planning_times_ms[j]
         self.abstract_expansions[j] += res["abstract_expansions"]
@@ -779,7 +783,7 @@ class AStarBaseline:
             self.path_valid[j] = False
             self.controllers[j].reset_tracking([])
 
-    def reset(self) -> None:
+    def reset(self, seed: Optional[int] = None) -> None:
         self._initialized = False
         self._init_signature = None
         self._last_step_seen = -1
@@ -787,6 +791,7 @@ class AStarBaseline:
             self._init_controllers()
 
     def select_actions(self, obs_dict: Dict[int, np.ndarray]) -> Dict[int, np.ndarray]:
+        self.last_step_replan_ms = 0.0
         if (
             not self._initialized
             or self.env.current_step < self._last_step_seen
@@ -806,8 +811,12 @@ class AStarBaseline:
                     self.stall_counters[j] = 0
                 self._maybe_replan_uav(j)
                 self._prev_positions[j] = np.copy(self.env.positions[j])
+            t_tr0 = time.perf_counter()
             self._refresh_reference_commands()
+            self.last_tracker_time_ms = (time.perf_counter() - t_tr0) * 1000.0
             self._last_step_seen = self.env.current_step
+        else:
+            self.last_tracker_time_ms = 0.0
 
         return {j: np.copy(self.reference_actions[j]) for j in range(self.env.num_uavs)}
 
@@ -923,6 +932,7 @@ class HPABaseline(AStarBaseline):
         region_size: float = 25.0,
         d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
+        defer_initial_plan: bool = False,
     ):
         super().__init__(
             env=env,
@@ -933,6 +943,7 @@ class HPABaseline(AStarBaseline):
             d_safe=d_safe,
             obstacle_margin=obstacle_margin,
             planner_type="hpa",
+            defer_initial_plan=defer_initial_plan,
         )
 
 
@@ -981,7 +992,7 @@ class HybridAStarMAPPONavigator:
         if env is not None:
             self.reset()
 
-    def reset(self) -> None:
+    def reset(self, seed: Optional[int] = None) -> None:
         if self.env is None:
             return
         self.bounds = tuple(self.env.bounds)

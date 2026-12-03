@@ -11,6 +11,7 @@ Zero-duplicate optimization:
   `precomputed_obs_scans` caches across replanning, rewards, actor obs, and critic state.
 """
 
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
@@ -103,6 +104,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         apply_terminal_damping: Optional[bool] = None,
         lightweight_telemetry: bool = False,
         build_state: bool = True,
+        defer_initial_plan: bool = False,
     ):
         cfg = cfg or MasterConfig()
         if planner_type is not None:
@@ -133,13 +135,14 @@ class AStarGuidedEnv(MultiUAVEnv):
 
         self._guided_controllers_valid = False
         self._last_path_devs: Dict[int, float] = {}
-        self._guided_ready = True
+        self._guided_ready = not bool(defer_initial_plan)
         super().__init__(
             cfg=cfg,
             has_path_context=True,
             lightweight_telemetry=lightweight_telemetry,
             build_state=build_state,
         )
+        self._guided_ready = True
 
     def _build_planner(
         self,
@@ -248,6 +251,9 @@ class AStarGuidedEnv(MultiUAVEnv):
         self.reference_disps: Dict[int, np.ndarray] = {}
         self.active_wp_indices: Dict[int, int] = {}
         self.tracker_statuses: Dict[int, str] = {}
+        self.last_ref_tracker_ms: float = 0.0
+        self.cumulative_ref_tracker_ms: float = 0.0
+        self.last_step_replan_ms: float = 0.0
 
         for j in range(self.num_uavs):
             res = self._plan_single_uav(self.positions[j], self.stations[j])
@@ -288,6 +294,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         self._refresh_reference_commands()
 
     def _refresh_reference_commands(self) -> None:
+        t_ref0 = time.perf_counter()
         dt = self.cfg.physics.delta_t
         v_max = max(1e-6, float(self.cfg.physics.v_max))
         reach_tol = self.cfg.physics.reach_tolerance
@@ -313,6 +320,9 @@ class AStarGuidedEnv(MultiUAVEnv):
             self.reference_disps[j] = (cmd_vel * dt).astype(np.float32)
             self.active_wp_indices[j] = int(wp_idx)
             self.tracker_statuses[j] = trk_status
+        ref_ms = (time.perf_counter() - t_ref0) * 1000.0
+        self.last_ref_tracker_ms = ref_ms
+        self.cumulative_ref_tracker_ms += ref_ms
 
     def _maybe_replan_uav(self, j: int, current_dev: float) -> bool:
         if self.arrived_flags[j]:
@@ -329,6 +339,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         res = self._plan_single_uav(pos, self.stations[j])
         self.replanning_counts[j] += 1
         self.replanning_times_ms[j] += res["planning_time_ms"]
+        self.last_step_replan_ms += float(res["planning_time_ms"])
         self.planning_times_ms[j] += res["planning_time_ms"]
         self.abstract_expansions[j] += res["abstract_expansions"]
         self.fine_expansions[j] += res["fine_expansions"]
@@ -381,6 +392,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         return self._get_observations(), state
 
     def _get_observations(self) -> Dict[int, np.ndarray]:
+        t_obs0 = time.perf_counter()
         rem_time = max(0.0, float(self.episode_length - self.current_step)) / max(1.0, float(self.episode_length))
         if self.cfg.physics.terminate_on_collision:
             peer_alive = {j: not self.collided_uavs.get(j, False) for j in range(self.num_uavs)}
@@ -389,7 +401,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         controllers_ready = getattr(self, "_guided_controllers_valid", False)
         scans = self._last_obs_scans
         devs = self._last_path_devs
-        return {
+        out = {
             j: build_navigation_uav_obs(
                 spec=self.obs_spec,
                 uav_id=j,
@@ -409,6 +421,8 @@ class AStarGuidedEnv(MultiUAVEnv):
             )
             for j in range(self.num_uavs)
         }
+        self.last_obs_build_ms = (time.perf_counter() - t_obs0) * 1000.0
+        return out
 
     def _get_global_state(self) -> np.ndarray:
         rem_time = max(0.0, float(self.episode_length - self.current_step)) / max(1.0, float(self.episode_length))
@@ -461,8 +475,36 @@ class AStarGuidedEnv(MultiUAVEnv):
             applied_actions[j] = comb["combined_action"]
 
         # Single physics transition (zero duplicate obs/global_state build!)
+        t_phys0 = time.perf_counter()
         total_reward, base_done, info = self._step_physics(applied_actions)
+        self.last_step_physics_ms = (time.perf_counter() - t_phys0) * 1000.0
 
+        if str(r_cfg.reward_profile).lower() == "shaped" and float(self.residual_weight) > 0.0:
+            res_effort_per_uav: Dict[int, float] = {}
+            w_res_idle = float(getattr(r_cfg, "w_residual_idle", -0.35))
+            w_res_conf = float(getattr(r_cfg, "w_residual_conflict", -0.02))
+            was_arr_map = info.get("was_arrived", {})
+            for j in range(self.num_uavs):
+                if (was_arr_map.get(j, False) and p_cfg.stop_on_arrival) or self.arrived_flags[j]:
+                    continue
+                c_norm = float(np.linalg.norm(cmd_records[j]["bounded_correction"]))
+                if self._last_conflict_flags.get(j, False):
+                    res_effort_per_uav[j] = w_res_conf * (c_norm * c_norm)
+                else:
+                    res_effort_per_uav[j] = w_res_idle * (math.sqrt(c_norm * c_norm + 1e-4) - 0.01)
+            if res_effort_per_uav:
+                tot_res_effort = float(sum(res_effort_per_uav.values()))
+                total_reward = float(total_reward + tot_res_effort)
+                info["reward_components"]["smoothness"] = float(
+                    info["reward_components"].get("smoothness", 0.0) + tot_res_effort
+                )
+                sharing = str(getattr(r_cfg, "reward_sharing", "matched_team")).lower().strip()
+                for j in range(self.num_uavs):
+                    if not (was_arr_map.get(j, False) and p_cfg.stop_on_arrival):
+                        delta_j = tot_res_effort if sharing in ("matched_team", "team") else float(res_effort_per_uav.get(j, 0.0))
+                        info["individual_rewards"][j] = float(info["individual_rewards"][j] + delta_j)
+
+        # Single-pass polyline check after physics + optional shaped residual effort
         executed_disps: Dict[int, np.ndarray] = {}
         path_deviations: Dict[int, float] = {}
         path_progress: Dict[int, float] = {}
@@ -470,6 +512,7 @@ class AStarGuidedEnv(MultiUAVEnv):
         comp_path_prog_sum = 0.0
         comp_dev_sum = 0.0
         is_corridor = (r_cfg.reward_mode == "corridor_ablation")
+        self.last_step_replan_ms = 0.0
 
         for j in range(self.num_uavs):
             exec_disp = (self.positions[j] - prev_positions[j]).astype(np.float32)
@@ -541,6 +584,13 @@ class AStarGuidedEnv(MultiUAVEnv):
         info["cold_start_prep_ms"] = self.cold_start_prep_ms
         info["graph_memory_bytes"] = self.graph_memory_bytes
         info["static_cache_hit"] = self.static_cache_hit
+        info["ref_tracker_time_ms"] = self.last_ref_tracker_ms
+        info["step_replan_time_ms"] = self.last_step_replan_ms
+        info["obs_build_time_ms"] = float(self.last_obs_scan_ms + self.last_obs_build_ms)
+        info["step_physics_time_ms"] = float(self.last_step_physics_ms)
+        info["mean_ref_action_norm"] = float(np.mean([np.linalg.norm(cmd_records[j]["reference_action"]) for j in range(self.num_uavs)]))
+        info["mean_learned_correction_norm"] = float(np.mean([np.linalg.norm(cmd_records[j]["bounded_correction"]) for j in range(self.num_uavs)]))
+        info["mean_weighted_correction_norm"] = float(np.mean([np.linalg.norm(cmd_records[j]["weighted_correction"]) for j in range(self.num_uavs)]))
 
         if not self.lightweight_telemetry:
             info["reference_disps"] = {j: (cmd_records[j]["reference_action"] * max_disp).astype(np.float32) for j in range(self.num_uavs)}

@@ -9,7 +9,7 @@ parsed once per layout rather than inside per-step training hot loops.
 from collections import OrderedDict
 from dataclasses import dataclass
 import math
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 
@@ -100,7 +100,7 @@ def parse_obstacle(obs: Any) -> NormalizedObstacle:
     return NormalizedObstacle("cylinder", cx, cy, 0.5 * h, r, 0.0, h)
 
 
-def normalize_obstacles(obstacles: Sequence[Any]) -> Tuple[NormalizedObstacle, ...]:
+def normalize_obstacles(obstacles: Union[Sequence[Any], ObstacleTable]) -> Tuple[NormalizedObstacle, ...]:
     """Converts a sequence of obstacles (ignoring disabled dict entries) to canonical tuples."""
     if isinstance(obstacles, ObstacleTable):
         return obstacles.obstacles
@@ -114,7 +114,7 @@ def normalize_obstacles(obstacles: Sequence[Any]) -> Tuple[NormalizedObstacle, .
     return tuple(out)
 
 
-def compile_obstacle_table(obstacles: Sequence[Any]) -> ObstacleTable:
+def compile_obstacle_table(obstacles: Union[Sequence[Any], ObstacleTable]) -> ObstacleTable:
     """Returns a cached precompiled ObstacleTable for static obstacle geometry."""
     if isinstance(obstacles, ObstacleTable):
         return obstacles
@@ -138,7 +138,7 @@ def is_point_in_bounds(p: np.ndarray, bounds: Tuple[float, float, float, float, 
 
 def is_point_valid_3d(
     p: Any,
-    obstacles: Sequence[Any],
+    obstacles: Union[Sequence[Any], ObstacleTable],
     bounds: Optional[Tuple[float, float, float, float, float, float]] = None,
     margin: float = 0.0,
 ) -> bool:
@@ -303,7 +303,7 @@ def check_segment_sphere_3d(
 def segment_intersects_any_obstacle_3d(
     p0: Any,
     p1: Any,
-    obstacles: Sequence[Any],
+    obstacles: Union[Sequence[Any], ObstacleTable],
     margin: float = 0.0,
 ) -> bool:
     """Returns True if continuous 3D segment p0->p1 intersects any inflated obstacle."""
@@ -433,7 +433,7 @@ def obstacle_outward_normal_3d(
 
 def nearest_and_sensed_obstacles_3d(
     pos: Any,
-    obstacles: Sequence[Any],
+    obstacles: Union[Sequence[Any], ObstacleTable],
     sensing_radius: float = 25.0,
     margin: float = 0.0,
 ) -> Tuple[float, float, float, float, List[Tuple[float, float, float, float, NormalizedObstacle]]]:
@@ -469,7 +469,7 @@ def nearest_and_sensed_obstacles_3d(
 
 def compute_min_obstacle_clearance_3d(
     pos: Any,
-    obstacles: Sequence[Any],
+    obstacles: Union[Sequence[Any], ObstacleTable],
     margin: float = 2.0,
     default_if_empty: float = 50.0,
 ) -> float:
@@ -524,7 +524,7 @@ def segment_to_segment_min_distance_3d(
 def segment_min_obstacle_clearance_3d(
     p0: Any,
     p1: Any,
-    obstacles: Sequence[Any],
+    obstacles: Union[Sequence[Any], ObstacleTable],
     margin: float = 0.0,
     default_if_empty: float = 50.0,
 ) -> float:

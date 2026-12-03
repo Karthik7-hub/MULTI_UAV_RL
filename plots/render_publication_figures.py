@@ -19,7 +19,32 @@ from config import UAVPhysicsConfig, get_preset_config
 from env.geometry import compute_min_obstacle_clearance_3d, normalize_obstacles
 
 
-UAV_COLORS = ["#0284c7", "#8b5cf6", "#f59e0b", "#10b981"]
+plt.rcParams.update({
+    "figure.facecolor": "white",
+    "axes.facecolor": "white",
+    "savefig.facecolor": "white",
+    "font.sans-serif": ["DejaVu Sans", "Arial", "sans-serif"],
+})
+
+UAV_COLORS = [
+    "#0284c7", "#8b5cf6", "#f59e0b", "#10b981",
+    "#ef4444", "#06b6d4", "#ec4899", "#84cc16",
+    "#f97316", "#6366f1", "#14b8a6", "#a855f7",
+]
+
+METHOD_DISPLAY_NAMES = {
+    "astar": "Flat 3D A*",
+    "hpa": "Portal 3D HPA*",
+    "astar_orca": "3D A* + ORCA",
+    "rrt_star": "3D RRT*",
+    "sapf": "3D SAPF",
+    "mappo_pure": "Pure MAPPO",
+    "ippo": "IPPO",
+    "maddpg": "MADDPG",
+    "cppo": "CPPO",
+    "astar_mappo": "A* + MAPPO",
+    "hpa_mappo": "HPA* + MAPPO",
+}
 
 
 def _save_fig_outputs(fig: Any, save_path: str, save_pdf: bool = False) -> None:
@@ -101,6 +126,61 @@ def _load_recorded_episode_env(
     return use_preset, obstacles, bounds, reach_tol, csv_margin
 
 
+def _load_reference_paths(
+    traj_csv: str,
+    method: str,
+    seed: int,
+    meta_json: Optional[str] = None,
+) -> Dict[int, np.ndarray]:
+    """Loads planned initial global reference paths recorded alongside trajectories."""
+    meta_path = meta_json or os.path.join(os.path.dirname(traj_csv), "benchmark_trajectories_meta.json")
+    if not meta_path or not os.path.exists(meta_path):
+        return {}
+    try:
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            raw_meta = json.load(mf)
+        episodes_dict = raw_meta.get("episodes", raw_meta) if isinstance(raw_meta, dict) else {}
+        ep_meta = episodes_dict.get(f"{method}::{seed}") or {}
+        ref_raw = ep_meta.get("reference_paths") or {}
+        return {
+            int(k): np.asarray(v, dtype=np.float32)
+            for k, v in ref_raw.items()
+            if isinstance(v, (list, tuple)) and len(v) >= 2
+        }
+    except Exception:
+        return {}
+
+
+def _pick_representative_seed(
+    df_sub: pd.DataFrame,
+    episode_seed: Optional[int],
+    methods: Optional[Sequence[str]] = None,
+) -> int:
+    if episode_seed is not None:
+        return int(episode_seed)
+    use_df = df_sub
+    if methods and "method" in df_sub.columns and "episode_seed" in df_sub.columns:
+        seed_sets = [
+            set(df_sub[df_sub["method"] == m]["episode_seed"].dropna().astype(int).tolist())
+            for m in methods
+        ]
+        seed_sets = [s for s in seed_sets if s]
+        if seed_sets:
+            common = set.intersection(*seed_sets)
+            if common:
+                use_df = df_sub[df_sub["episode_seed"].astype(int).isin(common)]
+    if "scenario_mode" in use_df.columns:
+        for pref in ("crossing", "opposing", "bottleneck", "swap", "merging", "obstacle_constrained"):
+            hit = use_df[use_df["scenario_mode"].astype(str) == pref]
+            if len(hit) > 0:
+                return int(hit["episode_seed"].iloc[0])
+    if "episode_seed" in use_df.columns and len(use_df) > 0:
+        return int(use_df["episode_seed"].iloc[0])
+    if "episode_seed" in df_sub.columns and len(df_sub) > 0:
+        return int(df_sub["episode_seed"].iloc[0])
+    return 0
+
+
 def _draw_3d_obstacles(ax: Any, obstacles: Sequence[Any]) -> None:
     norm_obs = normalize_obstacles(obstacles)
     theta = np.linspace(0, 2 * np.pi, 24)
@@ -145,8 +225,9 @@ def plot_3d_multi_uav_trajectories(
         print(f"[Plotter] Skipping {save_path}: {msg}")
         return None
 
-    seed = episode_seed if episode_seed is not None else int(sub["episode_seed"].iloc[0])
-    sub = sub[sub["episode_seed"] == seed]
+    seed = _pick_representative_seed(sub, episode_seed)
+    if "episode_seed" in sub.columns:
+        sub = sub[sub["episode_seed"] == seed]
     if len(sub) == 0:
         msg = f"No trajectory rows found for method={method!r}, episode_seed={seed} in '{traj_csv}'."
         if strict:
@@ -157,25 +238,37 @@ def plot_3d_multi_uav_trajectories(
     use_preset, obstacles, bounds, _, _ = _load_recorded_episode_env(
         traj_csv, sub, method, seed, preset, None, meta_json=meta_json
     )
-    fig = plt.figure(figsize=(10, 8), dpi=220)
+    ref_paths = _load_reference_paths(traj_csv, method, seed, meta_json=meta_json)
+    fig = plt.figure(figsize=(9.6, 7.6), dpi=300, facecolor="white")
     ax = fig.add_subplot(111, projection="3d")
+    ax.set_facecolor("white")
     _draw_3d_obstacles(ax, obstacles)
 
-    for uav_id in sorted(sub["uav_id"].unique()):
+    uav_ids = sorted(sub["uav_id"].unique())
+    for idx_u, uav_id in enumerate(uav_ids):
         u_df = sub[sub["uav_id"] == uav_id].sort_values("step")
         c = UAV_COLORS[int(uav_id) % len(UAV_COLORS)]
-        ax.plot(u_df["x"], u_df["y"], u_df["z"], color=c, linewidth=2.4, label=f"UAV #{uav_id}")
-        ax.scatter([u_df["x"].iloc[0]], [u_df["y"].iloc[0]], [u_df["z"].iloc[0]], color=c, marker="o", s=45)
-        ax.scatter([u_df["goal_x"].iloc[0]], [u_df["goal_y"].iloc[0]], [u_df["goal_z"].iloc[0]], color=c, marker="^", s=70)
+        rp = ref_paths.get(int(uav_id))
+        if rp is not None and len(rp) >= 2:
+            rp_lbl = "Ref Path" if idx_u == 0 else None
+            ax.plot(rp[:, 0], rp[:, 1], rp[:, 2], color=c, linestyle="--", linewidth=1.25, alpha=0.55, label=rp_lbl)
+        ax.plot(u_df["x"], u_df["y"], u_df["z"], color=c, linewidth=2.2, label=f"UAV #{uav_id}")
+        ax.scatter([u_df["x"].iloc[0]], [u_df["y"].iloc[0]], [u_df["z"].iloc[0]], color=c, marker="o", s=45, edgecolors="white", linewidths=0.5)
+        ax.scatter([u_df["goal_x"].iloc[0]], [u_df["goal_y"].iloc[0]], [u_df["goal_z"].iloc[0]], color=c, marker="^", s=70, edgecolors="black", linewidths=0.4)
 
+    ax.view_init(elev=28, azim=-55)
     ax.set_xlim(bounds[0], bounds[1])
     ax.set_ylim(bounds[2], bounds[3])
     ax.set_zlim(bounds[4], bounds[5])
     ax.set_xlabel("X (m)")
     ax.set_ylabel("Y (m)")
     ax.set_zlabel("Z (m)")
-    ax.set_title(f"Synchronized 4-UAV 3D Trajectories: {method.upper()} ({use_preset}, seed={seed})")
-    ax.legend(loc="best", fontsize=8.5)
+    disp_m = METHOD_DISPLAY_NAMES.get(method, method.upper())
+    sc_tag = str(sub["scenario_mode"].iloc[0]) if "scenario_mode" in sub.columns else ""
+    sc_suffix = f", {sc_tag}" if sc_tag else ""
+    ax.set_title(f"{len(uav_ids)}-UAV 3D Trajectories: {disp_m} ({use_preset}{sc_suffix}, seed={seed})", fontsize=11)
+    if len(uav_ids) <= 8:
+        ax.legend(loc="upper right", fontsize=7.8, frameon=True, framealpha=0.9)
 
     fig.tight_layout()
     _save_fig_outputs(fig, save_path, save_pdf=save_pdf)
@@ -209,8 +302,9 @@ def plot_2d_topdown_and_clearance(
         print(f"[Plotter] Skipping {save_path}: {msg}")
         return None
 
-    seed = episode_seed if episode_seed is not None else int(sub["episode_seed"].iloc[0])
-    sub = sub[sub["episode_seed"] == seed]
+    seed = _pick_representative_seed(sub, episode_seed)
+    if "episode_seed" in sub.columns:
+        sub = sub[sub["episode_seed"] == seed]
     if len(sub) == 0:
         msg = f"No trajectory rows found for method={method!r}, episode_seed={seed} in '{traj_csv}'."
         if strict:
@@ -221,6 +315,7 @@ def plot_2d_topdown_and_clearance(
     use_preset, obstacles, bounds, use_tol, use_margin = _load_recorded_episode_env(
         traj_csv, sub, method, seed, preset, reach_tolerance, meta_json=meta_json
     )
+    ref_paths = _load_reference_paths(traj_csv, method, seed, meta_json=meta_json)
     norm_obs = normalize_obstacles(obstacles)
 
     fig, axes = plt.subplots(1, 3, figsize=(16, 5.2), dpi=220)
@@ -230,9 +325,13 @@ def plot_2d_topdown_and_clearance(
         circ = plt.Circle((obs.cx, obs.cy), obs.radius, color="#e11d48", alpha=0.28)
         ax_xy.add_patch(circ)
 
-    for uav_id in sorted(sub["uav_id"].unique()):
+    for idx_u, uav_id in enumerate(sorted(sub["uav_id"].unique())):
         u_df = sub[sub["uav_id"] == uav_id].sort_values("step")
         c = UAV_COLORS[int(uav_id) % len(UAV_COLORS)]
+        rp = ref_paths.get(int(uav_id))
+        if rp is not None and len(rp) >= 2:
+            rp_lbl = "Ref Path" if idx_u == 0 else None
+            ax_xy.plot(rp[:, 0], rp[:, 1], color=c, linestyle="--", linewidth=1.25, alpha=0.55, label=rp_lbl)
         ax_xy.plot(u_df["x"], u_df["y"], color=c, linewidth=2.2, label=f"UAV #{uav_id}")
         ax_xy.plot(u_df["x"].iloc[0], u_df["y"].iloc[0], "o", color=c, markersize=6)
         gx, gy, gz = float(u_df["goal_x"].iloc[0]), float(u_df["goal_y"].iloc[0]), float(u_df["goal_z"].iloc[0])
@@ -294,7 +393,7 @@ def plot_multi_algorithm_3d_comparison(
     if not target_methods:
         return None
 
-    seed = episode_seed if episode_seed is not None else int(df[df["method"] == target_methods[0]]["episode_seed"].iloc[0])
+    seed = _pick_representative_seed(df[df["method"].isin(target_methods)], episode_seed, methods=target_methods)
     n_panels = len(target_methods)
     cols = min(3, n_panels)
     rows = (n_panels + cols - 1) // cols
@@ -304,27 +403,186 @@ def plot_multi_algorithm_3d_comparison(
         sub = df[(df["method"] == m) & (df["episode_seed"] == seed)]
         if len(sub) == 0:
             sub = df[df["method"] == m]
-            m_seed = int(sub["episode_seed"].iloc[0])
+            m_seed = _pick_representative_seed(sub, None)
             sub = sub[sub["episode_seed"] == m_seed]
         else:
             m_seed = seed
         use_preset, obstacles, bounds, _, _ = _load_recorded_episode_env(
             traj_csv, sub, m, m_seed, None, None, meta_json=meta_json
         )
+        ref_paths = _load_reference_paths(traj_csv, m, m_seed, meta_json=meta_json)
         ax = fig.add_subplot(rows, cols, idx, projection="3d")
+        ax.set_facecolor("white")
         _draw_3d_obstacles(ax, obstacles)
-        for uav_id in sorted(sub["uav_id"].unique()):
+        uav_ids = sorted(sub["uav_id"].unique())
+        for idx_u, uav_id in enumerate(uav_ids):
             u_df = sub[sub["uav_id"] == uav_id].sort_values("step")
             c = UAV_COLORS[int(uav_id) % len(UAV_COLORS)]
+            rp = ref_paths.get(int(uav_id))
+            if rp is not None and len(rp) >= 2:
+                ax.plot(rp[:, 0], rp[:, 1], rp[:, 2], color=c, linestyle="--", linewidth=1.1, alpha=0.50)
             ax.plot(u_df["x"], u_df["y"], u_df["z"], color=c, linewidth=2.0, label=f"UAV #{uav_id}")
+            ax.scatter([u_df["x"].iloc[0]], [u_df["y"].iloc[0]], [u_df["z"].iloc[0]], color=c, marker="o", s=28)
+            ax.scatter([u_df["goal_x"].iloc[0]], [u_df["goal_y"].iloc[0]], [u_df["goal_z"].iloc[0]], color=c, marker="^", s=45)
+        ax.view_init(elev=28, azim=-55)
         ax.set_xlim(bounds[0], bounds[1])
         ax.set_ylim(bounds[2], bounds[3])
         ax.set_zlim(bounds[4], bounds[5])
-        ax.set_title(f"{m.upper()} ({use_preset}, seed={m_seed})", fontsize=10)
-        if idx == 1:
+        ax.set_xlabel("X (m)", fontsize=8)
+        ax.set_ylabel("Y (m)", fontsize=8)
+        ax.set_zlabel("Z (m)", fontsize=8)
+        disp_m = METHOD_DISPLAY_NAMES.get(m, m.upper())
+        ax.set_title(f"{disp_m} ({use_preset}, seed={m_seed})", fontsize=10)
+        if idx == 1 and len(uav_ids) <= 8:
             ax.legend(loc="best", fontsize=7.5)
 
     fig.tight_layout()
+    _save_fig_outputs(fig, save_path, save_pdf=save_pdf)
+    plt.close(fig)
+    return save_path
+
+
+def plot_cooperative_interaction_timelines(
+    traj_csv: str,
+    save_path: str,
+    methods: Optional[Sequence[str]] = None,
+    episode_seed: Optional[int] = None,
+    meta_json: Optional[str] = None,
+    save_pdf: bool = False,
+) -> Optional[str]:
+    """Plots min inter-UAV separation, mean fleet speed, and cumulative interventions vs time."""
+    if not traj_csv or not os.path.exists(traj_csv):
+        return None
+    df = pd.read_csv(traj_csv)
+    if len(df) == 0:
+        return None
+
+    avail = list(dict.fromkeys(df["method"]))
+    pref_order = ["hpa", "hpa_mappo", "astar_mappo", "astar_orca", "mappo_pure", "ippo", "sapf"]
+    target_methods = [m for m in (methods or pref_order) if m in avail]
+    if not target_methods:
+        target_methods = avail[:5]
+
+    seed = _pick_representative_seed(df[df["method"].isin(target_methods)], episode_seed, methods=target_methods)
+    p_cfg = UAVPhysicsConfig()
+    d_safe = float(p_cfg.d_safe)
+    delta_t = float(p_cfg.delta_t)
+    v_max = float(p_cfg.v_max)
+
+    meta_path = meta_json or os.path.join(os.path.dirname(traj_csv), "benchmark_trajectories_meta.json")
+    episodes_dict: Dict[str, Any] = {}
+    if meta_path and os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                raw_m = json.load(mf)
+            episodes_dict = raw_m.get("episodes", raw_m) if isinstance(raw_m, dict) else {}
+        except Exception:
+            episodes_dict = {}
+
+    series_data = []
+    sc_label = ""
+    for m in target_methods:
+        sub = df[(df["method"] == m) & (df["episode_seed"] == seed)]
+        if len(sub) == 0:
+            sub = df[df["method"] == m]
+            m_seed = _pick_representative_seed(sub, None)
+            sub = sub[sub["episode_seed"] == m_seed]
+        else:
+            m_seed = seed
+        if len(sub) == 0:
+            continue
+        if not sc_label and "scenario_mode" in sub.columns:
+            sc_label = str(sub["scenario_mode"].iloc[0])
+
+        ep_meta = episodes_dict.get(f"{m}::{m_seed}") or {}
+        dt_m = float(ep_meta.get("delta_t", delta_t))
+        d_safe = float(ep_meta.get("d_safe", d_safe))
+
+        steps = sorted(sub["step"].unique())
+        times_s: List[float] = []
+        min_pair_ds: List[float] = []
+        mean_speeds: List[float] = []
+        cum_ivs: List[float] = []
+        cum_iv = 0.0
+        for st in steps:
+            s_df = sub[sub["step"] == st].sort_values("uav_id")
+            times_s.append(float(st) * dt_m)
+            if "min_peer_dist_m" in s_df.columns:
+                md = float(s_df["min_peer_dist_m"].min())
+            else:
+                pts = s_df[["x", "y", "z"]].to_numpy(dtype=np.float32)
+                arr_f = s_df["arrived"].to_numpy(dtype=int) if "arrived" in s_df.columns else np.zeros(len(pts), dtype=int)
+                md = 100.0
+                for a_i in range(len(pts)):
+                    for b_i in range(a_i + 1, len(pts)):
+                        if arr_f[a_i] and arr_f[b_i]:
+                            continue
+                        d_ab = float(np.linalg.norm(pts[a_i] - pts[b_i]))
+                        if d_ab < md:
+                            md = d_ab
+            min_pair_ds.append(md)
+            if "speed" in s_df.columns:
+                active_spd = s_df[s_df["arrived"] == 0]["speed"] if ("arrived" in s_df.columns and (s_df["arrived"] == 0).any()) else s_df["speed"]
+                mean_speeds.append(float(active_spd.mean()))
+            else:
+                mean_speeds.append(0.0)
+            if "step_interventions" in s_df.columns:
+                cum_iv += float(s_df["step_interventions"].max())
+            cum_ivs.append(cum_iv)
+        series_data.append((m, times_s, min_pair_ds, mean_speeds, cum_ivs))
+
+    if not series_data:
+        return None
+
+    palette = {
+        "hpa": "#ef4444",
+        "hpa_mappo": "#0284c7",
+        "astar_mappo": "#6366f1",
+        "astar_orca": "#10b981",
+        "mappo_pure": "#f59e0b",
+        "ippo": "#ec4899",
+        "sapf": "#64748b",
+    }
+    fig, axes = plt.subplots(1, 3, figsize=(15.8, 4.8), dpi=240, facecolor="white")
+    ax_sep, ax_spd, ax_iv = axes[0], axes[1], axes[2]
+
+    for m, ts, seps, spds, ivs in series_data:
+        col = palette.get(m, "#334155")
+        lbl = METHOD_DISPLAY_NAMES.get(m, m.upper())
+        ls = "--" if m == "hpa" else "-"
+        lw = 2.4 if m in ("hpa_mappo", "hpa", "astar_orca") else 1.8
+        ax_sep.plot(ts, seps, color=col, linestyle=ls, linewidth=lw, label=lbl)
+        ax_spd.plot(ts, spds, color=col, linestyle=ls, linewidth=lw, label=lbl)
+        ax_iv.plot(ts, ivs, color=col, linestyle=ls, linewidth=lw, label=lbl)
+
+    ax_sep.axhspan(0.0, d_safe, color="#fee2e2", alpha=0.55)
+    ax_sep.axhline(d_safe, color="#dc2626", linestyle="--", linewidth=1.4, label=f"d_safe = {d_safe:.1f} m")
+    ax_sep.axhline(8.5, color="#f59e0b", linestyle=":", linewidth=1.2, label="CPA Margin (8.5 m)")
+    ax_sep.set_xlabel("Simulated Time (s)")
+    ax_sep.set_ylabel("Min Inter-UAV Separation (m)")
+    ax_sep.set_title("Min Peer Separation Over Time")
+    ax_sep.set_ylim(bottom=0.0)
+    ax_sep.grid(True, alpha=0.35)
+    ax_sep.legend(loc="best", fontsize=7.6, frameon=True)
+
+    ax_spd.axhline(v_max, color="#64748b", linestyle=":", linewidth=1.2, label=f"v_max = {v_max:.1f} m/s")
+    ax_spd.set_xlabel("Simulated Time (s)")
+    ax_spd.set_ylabel("Active Mean Fleet Speed (m/s)")
+    ax_spd.set_title("Fleet Speed Profile (Stall vs Cruise)")
+    ax_spd.set_ylim(0.0, v_max * 1.15)
+    ax_spd.grid(True, alpha=0.35)
+    ax_spd.legend(loc="best", fontsize=7.6, frameon=True)
+
+    ax_iv.set_xlabel("Simulated Time (s)")
+    ax_iv.set_ylabel("Cumulative SafetyFilter Interventions")
+    ax_iv.set_title("Cumulative Safety Interventions Over Time")
+    ax_iv.set_ylim(bottom=0.0)
+    ax_iv.grid(True, alpha=0.35)
+    ax_iv.legend(loc="best", fontsize=7.6, frameon=True)
+
+    title_mode = sc_label or "cooperative"
+    fig.suptitle(f"Cooperative Conflict Dynamics ({title_mode}, seed={seed})", fontsize=12, fontweight="bold")
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
     _save_fig_outputs(fig, save_path, save_pdf=save_pdf)
     plt.close(fig)
     return save_path

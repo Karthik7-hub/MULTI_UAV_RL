@@ -9,7 +9,7 @@ final collision and kinematic constraint verification against:
 """
 
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from env.geometry import (
@@ -27,7 +27,7 @@ from env.geometry import (
 
 def compute_min_clearance(
     pos: np.ndarray,
-    obstacles: Sequence[Any],
+    obstacles: Union[Sequence[Any], ObstacleTable],
     margin: float = 2.0,
     default_if_empty: float = 50.0,
 ) -> float:
@@ -45,7 +45,7 @@ class SafetyFilter:
 
     def __init__(
         self,
-        obstacles: Sequence[Any],
+        obstacles: Union[Sequence[Any], ObstacleTable],
         d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
         bounds: Tuple[float, float, float, float, float, float] = (0.0, 200.0, 0.0, 200.0, 0.0, 100.0),
@@ -81,7 +81,7 @@ class SafetyFilter:
             "per_uav_obstacle_collisions": {},
             "per_uav_peer_collisions": {},
             "min_obstacle_clearance": 50.0,
-            "min_inter_uav_separation": 100.0,
+            "min_inter_uav_separation": None,
             "velocity_limit_violations": 0,
             "acceleration_limit_violations": 0,
             "emergency_braking_events": 0,
@@ -254,14 +254,14 @@ class SafetyFilter:
             min_obs_clear = 50.0
 
         n_uavs = len(uav_ids)
-        min_peer_sep = float("inf") if n_uavs >= 2 else 100.0
+        min_peer_sep = float("inf") if n_uavs >= 2 else None
         for idx_a in range(n_uavs):
             ja = uav_ids[idx_a]
             p0a, pfa = start_positions[ja], final_positions[ja]
             for idx_b in range(idx_a + 1, n_uavs):
                 jb = uav_ids[idx_b]
                 d_seg = segment_to_segment_min_distance_3d(p0a, pfa, start_positions[jb], final_positions[jb])
-                if d_seg < min_peer_sep:
+                if min_peer_sep is None or d_seg < min_peer_sep:
                     min_peer_sep = d_seg
                 if d_seg < max(0.0, self.d_safe - 1e-2):
                     peer_margin_viols += 1
@@ -271,8 +271,8 @@ class SafetyFilter:
                     collided_uav_ids[jb] = True
                 if d_seg < max(0.0, self.physical_peer_diam - 1e-2):
                     phys_peer_cols += 1
-        if min_peer_sep == float("inf"):
-            min_peer_sep = 100.0
+        if min_peer_sep is None or not math.isfinite(min_peer_sep):
+            min_peer_sep = None
 
         vel_viols = 0
         acc_viols = 0
@@ -325,7 +325,7 @@ class SafetyFilter:
             "prevented_peer_collisions": prev_peer,
             "prevented_collisions": prev_obs + prev_peer,
             "min_obstacle_clearance": float(min_obs_clear),
-            "min_inter_uav_separation": float(min_peer_sep),
+            "min_inter_uav_separation": float(min_peer_sep) if min_peer_sep is not None else None,
             "velocity_limit_violations": vel_viols,
             "acceleration_limit_violations": acc_viols,
             "emergency_braking_events": emerg_brake,
@@ -386,6 +386,225 @@ class SafetyFilter:
                 return False
         return True
 
+    @staticmethod
+    def _pure_brake_rollout(
+        p_start: np.ndarray,
+        v_start: np.ndarray,
+        max_dv: float,
+        dt: float,
+        n_tail: int,
+    ) -> Tuple[List[np.ndarray], int]:
+        """Rolls out a pure longitudinal deceleration sequence within max_dv per step.
+
+        Returns `(points, moving_steps)` where `points` has length `n_tail + 1`
+        starting at `p_start` and `moving_steps` counts non-stationary steps.
+        """
+        pts: List[np.ndarray] = [np.asarray(p_start, dtype=np.float32)]
+        p = np.asarray(p_start, dtype=np.float32).copy()
+        v = np.asarray(v_start, dtype=np.float32).copy()
+        moving_steps = 0
+        for step_idx in range(n_tail):
+            sp = float(np.linalg.norm(v))
+            if sp > 1e-6:
+                if sp <= max_dv + 1e-6:
+                    v = np.zeros(3, dtype=np.float32)
+                else:
+                    v = v * ((sp - max_dv) / sp)
+                    p = (p + v * dt).astype(np.float32)
+                if float(np.linalg.norm(v)) > 1e-6:
+                    moving_steps = step_idx + 1
+            pts.append(p.copy())
+        return pts, moving_steps
+
+    def _is_kinematic_tail_safe(
+        self,
+        j: int,
+        p0: np.ndarray,
+        v_cand: np.ndarray,
+        peer_tails: Dict[int, Tuple[List[np.ndarray], int]],
+        max_dv: float,
+        dt: float,
+        n_tail: int,
+        peer_buf: float,
+    ) -> bool:
+        """Checks 1-step plus pure-deceleration braking tail against bounds, obstacles, and peers."""
+        p1 = (p0 + v_cand * dt).astype(np.float32)
+        if (
+            p1[0] < self.x_min or p1[0] > self.x_max
+            or p1[1] < self.y_min or p1[1] > self.y_max
+            or p1[2] < self.z_min or p1[2] > self.z_max
+        ):
+            return False
+
+        rollout_pts, moving_roll = self._pure_brake_rollout(p1, v_cand, max_dv, dt, n_tail)
+        tail = [np.asarray(p0, dtype=np.float32)] + rollout_pts
+        moving_steps = moving_roll + 1 if float(np.linalg.norm(v_cand)) > 1e-6 else moving_roll
+
+        tol_margin = max(0.0, self.obstacle_margin - 1e-2)
+        for idx in range(moving_steps):
+            qa, qb = tail[idx], tail[idx + 1]
+            if (
+                qb[0] < self.x_min or qb[0] > self.x_max
+                or qb[1] < self.y_min or qb[1] > self.y_max
+                or qb[2] < self.z_min or qb[2] > self.z_max
+            ):
+                return False
+            if self.obs_table.count > 0 and segment_intersects_any_obstacle_3d(qa, qb, self.obs_table, margin=tol_margin):
+                return False
+
+        if self.obs_table.count > 0 and moving_steps == 0:
+            if segment_intersects_any_obstacle_3d(tail[0], tail[1], self.obs_table, margin=tol_margin):
+                return False
+
+        req_sep_1 = max(0.0, self.d_safe - 1e-2)
+        cull_r = (
+            float(np.linalg.norm(v_cand) * dt)
+            + float(len(tail) * max_dv * dt * 2.5)
+            + req_sep_1
+            + 12.0
+        )
+        for k, (k_tail, k_moving) in peer_tails.items():
+            if k == j:
+                continue
+            if float(np.linalg.norm(p0 - k_tail[0])) > cull_r:
+                continue
+            check_steps = max(1, min(len(tail) - 1, max(moving_steps, k_moving)))
+            for idx in range(check_steps):
+                req_d = req_sep_1 if idx == 0 else max(req_sep_1, self.d_safe + peer_buf)
+                d_seg = segment_to_segment_min_distance_3d(tail[idx], tail[idx + 1], k_tail[idx], k_tail[idx + 1])
+                if d_seg < req_d:
+                    return False
+        return True
+
+    def _apply_predictive_kinematic_braking(
+        self,
+        uav_ids: List[int],
+        filtered: Dict[int, np.ndarray],
+        current_positions: Dict[int, np.ndarray],
+        prev_velocities: Dict[int, np.ndarray],
+        v_max: Optional[float],
+        a_max: float,
+        dt: float,
+        uav_intervened: Dict[int, bool],
+    ) -> int:
+        """Anticipates obstacle/geofence/peer stopping bounds via kinematic deceleration.
+
+        Preserves honest planner stalling without adding artificial peer coordination,
+        and leaves only physically inescapable traps to the reactive geometric backstop.
+        """
+        max_dv = float(a_max) * dt
+        prop_kin: Dict[int, np.ndarray] = {}
+        min_brake: Dict[int, np.ndarray] = {}
+        prop_kin_pos: Dict[int, np.ndarray] = {}
+        max_speed = float(v_max) if v_max is not None else 0.0
+
+        for j in uav_ids:
+            p0 = np.asarray(current_positions[j], dtype=np.float32)
+            vt = ((filtered[j] - p0) / dt).astype(np.float32)
+            pv = prev_velocities.get(j)
+            if pv is not None:
+                max_speed = max(max_speed, float(np.linalg.norm(pv)))
+            vk = self._project_velocity_kinematic(vt, pv, v_max, a_max, dt)
+            prop_kin[j] = vk
+            max_speed = max(max_speed, float(np.linalg.norm(vk)))
+            prop_kin_pos[j] = (p0 + vk * dt).astype(np.float32)
+            min_brake[j] = self._project_velocity_kinematic(
+                np.zeros(3, dtype=np.float32), pv, v_max, a_max, dt
+            )
+
+        n_tail = max(1, int(math.ceil(max(1.0, max_speed) / max(1e-4, max_dv)))) + 1
+        peer_buf = 0.5 * float(a_max) * dt * dt
+
+        all_tails: Dict[int, Tuple[List[np.ndarray], int]] = {}
+        for k in uav_ids:
+            p0k = np.asarray(current_positions[k], dtype=np.float32)
+            p1k = (p0k + prop_kin[k] * dt).astype(np.float32)
+            pts_k, mov_k = self._pure_brake_rollout(p1k, prop_kin[k], max_dv, dt, n_tail)
+            all_tails[k] = ([p0k] + pts_k, mov_k + (1 if float(np.linalg.norm(prop_kin[k])) > 1e-6 else 0))
+
+        chosen_v: Dict[int, np.ndarray] = dict(prop_kin)
+        conflict_set = set()
+        for j in uav_ids:
+            p0 = np.asarray(current_positions[j], dtype=np.float32)
+            if not self._is_kinematic_tail_safe(j, p0, prop_kin[j], all_tails, max_dv, dt, n_tail, peer_buf):
+                conflict_set.add(j)
+
+        if conflict_set:
+            for j in conflict_set:
+                chosen_v[j] = min_brake[j]
+
+            for _ in range(2):
+                peer_tails: Dict[int, Tuple[List[np.ndarray], int]] = {}
+                for k in uav_ids:
+                    p0k = np.asarray(current_positions[k], dtype=np.float32)
+                    p1k = (p0k + chosen_v[k] * dt).astype(np.float32)
+                    pts_k, mov_k = self._pure_brake_rollout(p1k, chosen_v[k], max_dv, dt, n_tail)
+                    peer_tails[k] = ([p0k] + pts_k, mov_k + (1 if float(np.linalg.norm(chosen_v[k])) > 1e-6 else 0))
+
+                any_changed = False
+                for j in uav_ids:
+                    p0 = np.asarray(current_positions[j], dtype=np.float32)
+                    pv = prev_velocities.get(j)
+                    vt = prop_kin[j]
+                    best_v: Optional[np.ndarray] = None
+
+                    for beta in (1.0, 0.8, 0.6, 0.4, 0.2, 0.0):
+                        v_try = self._project_velocity_kinematic(vt * beta, pv, v_max, a_max, dt)
+                        if self._is_kinematic_tail_safe(j, p0, v_try, peer_tails, max_dv, dt, n_tail, peer_buf):
+                            best_v = v_try
+                            break
+
+                    if best_v is None and pv is not None:
+                        for beta in (0.5, 0.0):
+                            v_try = self._project_velocity_kinematic(pv * beta, pv, v_max, a_max, dt)
+                            if self._is_kinematic_tail_safe(j, p0, v_try, peer_tails, max_dv, dt, n_tail, peer_buf):
+                                best_v = v_try
+                                break
+
+                    if best_v is None and pv is not None:
+                        pv_xy = math.hypot(float(pv[0]), float(pv[1]))
+                        px_u, py_u = (
+                            (-float(pv[1]) / pv_xy, float(pv[0]) / pv_xy) if pv_xy > 1e-4 else (0.0, 1.0)
+                        )
+                        relief_dirs = (
+                            np.array([px_u, py_u, 0.0], dtype=np.float32),
+                            np.array([-px_u, -py_u, 0.0], dtype=np.float32),
+                            np.array([0.0, 0.0, 1.0], dtype=np.float32),
+                            np.array([0.0, 0.0, -1.0], dtype=np.float32),
+                        )
+                        for base_v in (min_brake[j], np.zeros(3, dtype=np.float32)):
+                            for dv_dir in relief_dirs:
+                                v_try = self._project_velocity_kinematic(base_v + dv_dir * max_dv, pv, v_max, a_max, dt)
+                                if self._is_kinematic_tail_safe(j, p0, v_try, peer_tails, max_dv, dt, n_tail, peer_buf):
+                                    best_v = v_try
+                                    break
+                            if best_v is not None:
+                                break
+
+                    # Never relax into an unbraked 1-step move that lacks a safe stopping tail;
+                    # default directly to kinematically bounded maximum braking.
+                    if best_v is None:
+                        best_v = min_brake[j]
+
+                    if not np.allclose(chosen_v[j], best_v, atol=1e-5):
+                        any_changed = True
+                    chosen_v[j] = best_v
+                    p1j = (p0 + best_v * dt).astype(np.float32)
+                    pts_j, mov_j = self._pure_brake_rollout(p1j, best_v, max_dv, dt, n_tail)
+                    peer_tails[j] = ([p0] + pts_j, mov_j + (1 if float(np.linalg.norm(best_v)) > 1e-6 else 0))
+
+                if not any_changed:
+                    break
+
+        pred_interventions = 0
+        for j in uav_ids:
+            p0 = np.asarray(current_positions[j], dtype=np.float32)
+            filtered[j] = (p0 + chosen_v[j] * dt).astype(np.float32)
+            if conflict_set and float(np.linalg.norm(filtered[j] - prop_kin_pos[j])) > 1e-3:
+                pred_interventions += 1
+                uav_intervened[j] = True
+        return pred_interventions
+
     def filter_trajectories(
         self,
         proposed_positions: Dict[int, np.ndarray],
@@ -426,6 +645,18 @@ class SafetyFilter:
                     proposed_peer_cols += 1
 
         if enable_filter:
+            if delta_t is not None and delta_t > 1e-6 and a_max is not None and prev_velocities is not None:
+                interventions += self._apply_predictive_kinematic_braking(
+                    uav_ids=uav_ids,
+                    filtered=filtered,
+                    current_positions=current_positions,
+                    prev_velocities=prev_velocities,
+                    v_max=v_max,
+                    a_max=float(a_max),
+                    dt=float(delta_t),
+                    uav_intervened=uav_intervened,
+                )
+
             if self.obs_table.count > 0:
                 for _ in range(3):
                     any_obs_interv = False
@@ -532,12 +763,27 @@ class SafetyFilter:
                     if self._segment_safe_for_uav(j, p0, p_kin, uav_ids, current_positions, filtered):
                         filtered[j] = p_kin
                     elif pv is not None:
-                        # Try smooth tangential/decelerating steer within a_max toward proposed_positions[j]
                         v_prop = ((np.asarray(proposed_positions[j], dtype=np.float32) - p0) / dt).astype(np.float32)
-                        v_prop_kin = self._project_velocity_kinematic(v_prop, pv, v_max, a_max, dt)
-                        p_prop_kin = (p0 + v_prop_kin * dt).astype(np.float32)
-                        if self._segment_safe_for_uav(j, p0, p_prop_kin, uav_ids, current_positions, filtered):
-                            filtered[j] = p_prop_kin
+                        max_dv = (float(a_max) * dt) if a_max is not None else float(v_max or 5.0)
+                        pv_xy = math.hypot(float(pv[0]), float(pv[1]))
+                        if pv_xy > 1e-4:
+                            px_u, py_u = -float(pv[1]) / pv_xy, float(pv[0]) / pv_xy
+                        else:
+                            px_u, py_u = 0.0, 1.0
+                        cand_targets = [
+                            v_prop,
+                            pv + np.array([px_u * max_dv, py_u * max_dv, 0.0], dtype=np.float32),
+                            pv + np.array([-px_u * max_dv, -py_u * max_dv, 0.0], dtype=np.float32),
+                            pv + np.array([0.0, 0.0, max_dv], dtype=np.float32),
+                            pv + np.array([0.0, 0.0, -max_dv], dtype=np.float32),
+                            np.zeros(3, dtype=np.float32),
+                        ]
+                        for c_tgt in cand_targets:
+                            vc_kin = self._project_velocity_kinematic(c_tgt, pv, v_max, a_max, dt)
+                            pc_kin = (p0 + vc_kin * dt).astype(np.float32)
+                            if self._segment_safe_for_uav(j, p0, pc_kin, uav_ids, current_positions, filtered):
+                                filtered[j] = pc_kin
+                                break
 
         final_check = self.verify_final_positions(
             filtered,

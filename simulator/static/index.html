@@ -35,10 +35,16 @@
                 <i class="fa-solid fa-cube"></i>
                 <select id="preset-selector" class="badge-select" title="Airspace Scenario Preset"></select>
             </div>
-            <label class="status-badge toggle-checkbox" title="Stage-1 Single-UAV Diagnostic Debugging Only" style="cursor:pointer;">
-                <input type="checkbox" id="diagSingleToggle">
-                <span>1-UAV Diag</span>
-            </label>
+            <div class="status-badge select-badge" title="Fleet Size (4 / 8 / 12 UAVs or 1-UAV Diagnostic)">
+                <i class="fa-solid fa-helicopter"></i>
+                <select id="uavCountSelector" class="badge-select">
+                    <option value="4" selected>4 UAVs</option>
+                    <option value="8">8 UAVs</option>
+                    <option value="12">12 UAVs</option>
+                    <option value="1">1-UAV Diag</option>
+                </select>
+                <input type="checkbox" id="diagSingleToggle" style="display:none;">
+            </div>
             <div class="status-badge" id="nav-planner-badge">
                 <i class="fa-solid fa-route"></i>
                 <span id="badge-planner-name">Planner: Portal 3D HPA*</span>
@@ -54,7 +60,11 @@
                 <button class="view-btn" id="btn-camera-top" title="Top-Down View">Top</button>
                 <button class="view-btn" id="btn-camera-side" title="Side Elevation View">Side</button>
                 <button class="view-btn active" id="btn-camera-reset" title="Isometric 3D View">3D</button>
+                <button class="view-btn" id="btn-camera-follow" title="Follow Selected UAV Camera">Follow U0</button>
             </div>
+            <button class="view-btn benchmark-btn" id="btn-export-mission" title="Export Actual Mission Trajectories &amp; Metrics (JSON)">
+                <i class="fa-solid fa-download"></i> Export
+            </button>
             <button class="view-btn benchmark-btn" id="btn-open-compare" title="Run Matched Multi-Algorithm Benchmark Table">
                 <i class="fa-solid fa-table-list"></i> Benchmark
             </button>
@@ -74,6 +84,28 @@
                 <!-- Airspace Bounds & Planner Sync -->
                 <div class="section-group">
                     <div class="section-header">Airspace &amp; Planner Parameters</div>
+                    <div class="field-row">
+                        <span class="field-label">Cooperative Scenario</span>
+                        <select id="scenario-mode-selector" class="control-select compact" style="height:26px; max-width:152px;" title="Start/Goal Layout Topology">
+                            <option value="crossing" selected>crossing (central X)</option>
+                            <option value="opposing">opposing (head-on)</option>
+                            <option value="bottleneck">bottleneck (converge)</option>
+                            <option value="swap">swap (position swap)</option>
+                            <option value="merging">merging (converge lane)</option>
+                            <option value="obstacle_constrained">obstacle crossing</option>
+                            <option value="corridor">corridor (shared lane)</option>
+                            <option value="dense">dense (multi-UAV)</option>
+                            <option value="randomized">randomized (varied)</option>
+                            <option value="default">default (control ring)</option>
+                        </select>
+                    </div>
+                    <div class="field-row">
+                        <span class="field-label">Mission Seed</span>
+                        <div class="range-inputs">
+                            <input type="number" id="inSeed" class="num-input" value="42" min="0" step="1" title="Reproducible Random Seed">
+                            <span class="panel-header-badge" id="scenarioDiffBadge" title="Nominal Spatiotemporal Conflict Level">—</span>
+                        </div>
+                    </div>
                     <div class="field-row">
                         <span class="field-label">X Domain</span>
                         <div class="range-inputs">
@@ -103,24 +135,24 @@
                     </div>
                     <div class="param-row">
                         <div class="param-field">
-                            <label>Region Size (m)</label>
+                            <label title="HPA* coarse portal cluster size (m)">Region Size (m)</label>
                             <input type="number" id="inRegionSize" class="param-input" value="25" min="10" max="100" step="5">
                         </div>
                         <div class="param-field">
-                            <label>Voxel Res (m)</label>
+                            <label title="3D occupancy grid resolution (m)">Voxel Res (m)</label>
                             <input type="number" id="inVoxelRes" class="param-input" value="5" min="2" max="15" step="1">
                         </div>
                         <div class="param-field">
-                            <label>Sensing Radius (m)</label>
+                            <label title="Local onboard sensing range (m) for peer & obstacle detection">Sensing Radius (m)</label>
                             <input type="number" id="inSensingRadius" class="param-input" value="25" min="5" max="80" step="5">
                         </div>
                         <div class="param-field">
-                            <label>Residual w (<span id="resWLabel">1.00</span>)</label>
+                            <label title="Blend weight w for MAPPO residual offset (0 = pure global path, 1 = full policy)">Residual w (<span id="resWLabel">1.00</span>)</label>
                             <input type="range" id="inResidualWeight" value="1.0" min="0" max="1" step="0.05" style="margin-top:5px;">
                         </div>
                     </div>
                     <div style="display:flex; justify-content:space-between; margin-top:4px;">
-                        <label class="toggle-checkbox">
+                        <label class="toggle-checkbox" title="Continuously clamps unsafe velocity commands within d_safe and obstacle margins">
                             <input type="checkbox" id="chkSafetyFilter" checked>
                             <span>Safety Filter</span>
                         </label>
@@ -133,13 +165,16 @@
 
                 <!-- 3D HPA* & Fleet Visualization Layers -->
                 <div class="section-group">
-                    <div class="section-header">3D Structural Layers</div>
+                    <div class="section-header">3D Diagnostic Layers</div>
                     <div class="layer-toggle-grid">
                         <label class="toggle-checkbox"><input type="checkbox" id="lyrExecPath" checked><span>Executed Paths</span></label>
-                        <label class="toggle-checkbox"><input type="checkbox" id="lyrRegions" checked><span>HPA* Regions</span></label>
-                        <label class="toggle-checkbox"><input type="checkbox" id="lyrPortals" checked><span>HPA* Portals</span></label>
-                        <label class="toggle-checkbox"><input type="checkbox" id="lyrSensing" checked><span>25m Sensing</span></label>
-                        <label class="toggle-checkbox"><input type="checkbox" id="lyrVectors" checked><span>Control Vectors</span></label>
+                        <label class="toggle-checkbox" title="Reveal complete executed trajectories upfront instead of progressive real-time flight trails"><input type="checkbox" id="chkFullPreview"><span>Full Preview</span></label>
+                        <label class="toggle-checkbox"><input type="checkbox" id="lyrSafeBubble" checked><span>d_safe Bubbles</span></label>
+                        <label class="toggle-checkbox"><input type="checkbox" id="lyrConflicts" checked><span>Conflict Zones</span></label>
+                        <label class="toggle-checkbox"><input type="checkbox" id="lyrSensing"><span id="lyrSensingLabel">25m Sensing</span></label>
+                        <label class="toggle-checkbox"><input type="checkbox" id="lyrVectors"><span>Action Vectors</span></label>
+                        <label class="toggle-checkbox"><input type="checkbox" id="lyrRegions"><span>HPA* Regions</span></label>
+                        <label class="toggle-checkbox"><input type="checkbox" id="lyrPortals"><span>HPA* Portals</span></label>
                     </div>
                 </div>
 
@@ -204,25 +239,29 @@
 
             <div class="panel-content">
                 <div id="errorAlertBox" class="alert-banner"></div>
+                <div id="warningAlertBox" class="alert-banner warn"></div>
 
                 <!-- Fleet Summary Grid -->
                 <div class="section-group">
                     <div class="section-header">Fleet Mission Summary</div>
                     <div class="comp-metrics-grid" style="border-radius:6px; border:1px solid var(--border-hairline);">
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Arrivals</span><span class="comp-metric-value" id="mArrivals">—</span></div>
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Collisions (Obs/Peer)</span><span class="comp-metric-value" id="mCollisions">—</span></div>
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Interv / Margin Viol</span><span class="comp-metric-value" id="mInterventions">—</span></div>
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Min Obs / Peer Clear</span><span class="comp-metric-value" id="mMinObsClear">—</span></div>
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Exec / Plan Len</span><span class="comp-metric-value" id="mLengths">—</span></div>
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Propulsion Energy</span><span class="comp-metric-value" id="mEnergy">—</span></div>
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Cold / Query (Cache)</span><span class="comp-metric-value" id="mTimings">—</span></div>
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Checkpoint / Eff w</span><span class="comp-metric-value" id="mCkptStatus">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="UAVs that reached goals / total UAVs | Clean fleet success with zero collisions (YES/NO)">Arrivals / Success</span><span class="comp-metric-value" id="mArrivals">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="Simulated UAV mission clock in seconds (steps × 0.5s, NOT wall-clock wait time) and completion status">Mission Time (Sim)</span><span class="comp-metric-value" id="mSimTime">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="Global route compute latency in milliseconds: Cold one-time map graph build / Query route search (cache state)">Plan (Cold / Query)</span><span class="comp-metric-value" id="mTimings">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="Mean per-step compute latency (ms): local neural policy inference / total control step incl. safety filter">Step (Policy / Total)</span><span class="comp-metric-value" id="mLocalLat">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="Closest UAV-to-UAV center separation (safety limit d_safe=5.0m) / closest clearance to any obstacle">Min Gap (Peer / Obs)</span><span class="comp-metric-value" id="mMinObsClear">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="Physical collisions | Safety-shield interventions | Emergency braking events (> a_max=2.0 m/s²). Hover value for peak speed & accel">Safety (Col / Shld / Brk)</span><span class="comp-metric-value" id="mCollisions">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="Sum of actual path length flown across all UAVs vs planned global reference length">Total Dist (Flown / Ref)</span><span class="comp-metric-value" id="mLengths">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="Estimated fleet aerodynamic propulsion work (kJ) over the mission">Propulsion Energy</span><span class="comp-metric-value" id="mEnergy">—</span></div>
+                        <div class="comp-metric-cell" style="grid-column: span 2;"><span class="comp-metric-label" title="Loaded policy checkpoint | Residual weight w | Nominal crossing conflict difficulty">Model / Residual w / Conflict</span><span class="comp-metric-value" id="mCkptStatus">—</span></div>
+                        <div class="metric-guide-note"><b>s</b> = simulated flight clock (0.5 s/step) &middot; <b>ms</b> = CPU/GPU compute latency &middot; hover labels for details</div>
                     </div>
                 </div>
 
                 <!-- Selected UAV Switcher & 2x2 Telemetry -->
                 <div class="section-group">
                     <div class="section-header">UAV Telemetry (Step <span id="inspStepNum">0</span>)</div>
+                    <div id="fleetLiveStrip" class="live-coop-strip neutral" title="Live continuous fleet separation and actual active coordination state at current playback clock">d_min(t): — &middot; Ready</div>
                     <div id="uavTabRow" class="uav-tabs"></div>
                     <div class="telemetry-2x2">
                         <div class="telemetry-box">
@@ -243,10 +282,10 @@
                         </div>
                     </div>
                     <div class="comp-metrics-grid" style="margin-top:4px; border-radius:6px; border:1px solid var(--border-hairline);">
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Sensed Obs / Peers</span><span class="comp-metric-value" id="uSensed">—</span></div>
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Region ID (HPA*)</span><span class="comp-metric-value" id="uRegion">—</span></div>
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Path Dev / Replans</span><span class="comp-metric-value" id="uDevReplan">—</span></div>
-                        <div class="comp-metric-cell"><span class="comp-metric-label">Exp (Abs / Fine)</span><span class="comp-metric-value" id="uExpansions">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" id="uSensedLabel" title="Obstacles and peer UAVs currently inside local sensing radius, plus nearest peer distance">Sensed Obs / Peers (25m)</span><span class="comp-metric-value" id="uSensed">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="Current HPA* 3D coarse cluster index (ix, iy, iz)">HPA* Grid Cell (x,y,z)</span><span class="comp-metric-value" id="uRegion">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="Lateral distance off global reference path (m) | Local replanning calls triggered">Ref Drift / Replans</span><span class="comp-metric-value" id="uDevReplan">—</span></div>
+                        <div class="comp-metric-cell"><span class="comp-metric-label" title="Global search nodes expanded: coarse HPA* portal graph / fine 3D voxel grid">Search Nodes (Abs / Fine)</span><span class="comp-metric-value" id="uExpansions">—</span></div>
                     </div>
                 </div>
 
@@ -279,9 +318,9 @@
                         <div class="action-value mono" id="act-speed-cmd">—</div>
                     </div>
                     <div class="planner-vec-box">
-                        <div>Ref Disp  : <span id="uVecRef">—</span></div>
-                        <div>Corr Disp : <span id="uVecCorr">—</span></div>
-                        <div>Exec Disp : <span id="uVecExec">—</span></div>
+                        <div title="Planned global waypoint step direction">Planned Step : <span id="uVecRef">—</span></div>
+                        <div title="Learned MAPPO cooperative offset added to planned step">RL Offset    : <span id="uVecCorr">—</span></div>
+                        <div title="Final velocity/displacement executed after safety filter">Actual Step  : <span id="uVecExec">—</span></div>
                     </div>
                 </div>
 
@@ -337,14 +376,20 @@
                     </div>
                 </div>
 
-                <!-- Multi-Planner Comparative Overlay Inspector -->
+                <!-- Multi-Planner Synchronized Replay Inspector -->
                 <div id="inspector-compare-view" style="display:none;">
                     <div class="section-group">
-                        <div class="section-header">Active Trajectory Layers (Compare Mode)</div>
-                        <div class="comp-check-list" id="compare-layer-checklist" style="max-height:260px; overflow-y:auto;"></div>
+                        <div class="section-header-row">
+                            <div class="section-header">Synchronized Compare Mode</div>
+                            <label class="toggle-checkbox" title="Overlay selected trajectories in 3D (off by default to keep 3D uncluttered)">
+                                <input type="checkbox" id="chkCompareOverlay3D">
+                                <span style="font-size:10.5px;">3D Overlay</span>
+                            </label>
+                        </div>
+                        <div class="comp-check-list" id="compare-layer-checklist" style="max-height:190px; overflow-y:auto;"></div>
                     </div>
                     <div class="section-group">
-                        <div class="section-header">Comparative Telemetry</div>
+                        <div class="section-header">Side-by-Side Sync Replay Panels</div>
                         <div id="compare-cards-container"></div>
                     </div>
                 </div>
@@ -394,30 +439,32 @@
                 <button class="btn-playback" id="btnStepFwd" title="Step Forward">&#9654;&#9654;</button>
                 <button class="btn-playback" id="btn-reset-sim" title="Restart"><i class="fa-solid fa-rotate-left"></i></button>
             </div>
-            <select id="speedSelect" class="control-select" style="height:28px; padding:0 6px;">
-                <option value="360">0.5x</option>
-                <option value="180" selected>1x</option>
-                <option value="80">2x</option>
+            <select id="speedSelect" class="control-select" style="height:28px; padding:0 6px;" title="Visual Playback Speed Multiplier">
+                <option value="0.25">0.25x</option>
+                <option value="0.5">0.5x</option>
+                <option value="1" selected>1x</option>
+                <option value="2">2x</option>
+                <option value="4">4x</option>
             </select>
         </div>
 
         <div class="control-center">
-            <span class="step-label" id="step-counter">Step 0 / 0</span>
-            <input type="range" id="timeline-slider" min="0" max="0" value="0" class="step-slider">
+            <span class="step-label" id="step-counter" title="Current replay step and simulated flight time (s)">Step 0 / 0 &middot; 0.0s</span>
+            <input type="range" id="timeline-slider" min="0" max="0" step="0.02" value="0" class="step-slider">
         </div>
 
         <div class="control-right">
             <label class="toggle-checkbox">
                 <input type="checkbox" id="chk-show-path" checked>
-                <span>Planned</span>
+                <span>Ref Paths</span>
             </label>
             <label class="toggle-checkbox">
-                <input type="checkbox" id="chk-show-explored" checked>
+                <input type="checkbox" id="chk-show-explored">
                 <span>Explored</span>
             </label>
             <label class="toggle-checkbox">
                 <input type="checkbox" id="chk-show-halos">
-                <span>Halos</span>
+                <span>Margins</span>
             </label>
         </div>
     </footer>
@@ -440,12 +487,12 @@
                             <tr>
                                 <th>Planner</th>
                                 <th>Status</th>
-                                <th>Arr%</th>
+                                <th>Arrived%</th>
                                 <th>Phys Colls</th>
                                 <th>Margin Viol</th>
-                                <th>Interv</th>
-                                <th>Min Clear</th>
-                                <th>Plan / Exec (m)</th>
+                                <th>Shield Activations</th>
+                                <th>Min Obs Gap</th>
+                                <th>Ref / Flown (m)</th>
                                 <th>Energy (kJ)</th>
                                 <th>Cold / Query (ms)</th>
                             </tr>

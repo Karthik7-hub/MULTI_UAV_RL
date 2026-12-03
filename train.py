@@ -39,21 +39,22 @@ from utils.device import DeviceManager, set_global_seeds
 
 CURRICULUM_STAGES = [
     {"stage": 1, "name": "obstacle_free", "modes": ["obstacle_free"], "ratio": 0.45, "min_eps": 25, "gate_sr": 0.75},
-    {"stage": 2, "name": "single_obstacle", "modes": ["single_obstacle"], "ratio": 0.55, "min_eps": 30, "gate_sr": 0.70},
-    {"stage": 3, "name": "four_obstacles", "modes": ["sparse"], "ratio": 0.70, "min_eps": 40, "gate_sr": 0.65},
+    {"stage": 2, "name": "sparse_coop_obstacles", "modes": ["sparse", "obstacle_constrained"], "ratio": 0.60, "min_eps": 35, "gate_sr": 0.65},
+    {"stage": 3, "name": "cooperative_maneuvers", "modes": ["crossing", "opposing", "merging", "swap", "corridor"], "ratio": 0.75, "min_eps": 45, "gate_sr": 0.60},
     {
         "stage": 4,
         "name": "cooperative_crossing_bottleneck",
-        "modes": ["crossing", "corridor", "opposing", "bottleneck"],
-        "ratio": 0.80,
+        "modes": ["crossing", "opposing", "bottleneck", "merging", "swap", "single_obstacle", "obstacle_constrained"],
+        "ratio": 0.85,
         "min_eps": 55,
         "gate_sr": 0.60,
     },
-    {"stage": 5, "name": "eight_obstacles", "modes": ["eight_obstacles"], "ratio": 0.90, "min_eps": 70, "gate_sr": 0.55},
+    {"stage": 5, "name": "cluttered_coordination", "modes": ["eight_obstacles", "dense", "chokepoint", "canyon", "spheres"], "ratio": 0.95, "min_eps": 70, "gate_sr": 0.55},
     {
         "stage": 6,
-        "name": "dense_multi_uav_mix",
-        "modes": ["dense", "default", "nav_general", "random_clutter", "crossing", "opposing", "bottleneck"],
+        "name": "mature_cooperative_mix",
+        # ~9% independent control, ~27% crossing/swap, ~18% opposing, ~18% bottleneck, ~27% obstacle-constrained/merging/dense
+        "modes": ["default", "crossing", "crossing", "swap", "opposing", "opposing", "bottleneck", "bottleneck", "merging", "dense", "obstacle_constrained"],
         "ratio": 1.00,
         "min_eps": 999999,
         "gate_sr": 1.01,
@@ -120,7 +121,20 @@ CSV_COLUMNS = [
     "rew_time",
     "rew_path_progress",
     "rew_deviation",
+    "wall_clock_sec",
+    "episode_duration_s",
+    "env_time_s",
+    "inference_time_s",
+    "update_time_s",
+    "val_time_s",
+    "io_time_s",
+    "env_steps_per_sec",
 ]
+
+
+def _sync_cuda_dev(device: Any) -> None:
+    if getattr(device, "type", str(device)) == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
 
 
 def _file_sha256(path: Optional[str]) -> Optional[str]:
@@ -168,7 +182,11 @@ def build_config_from_args(args: argparse.Namespace) -> MasterConfig:
     cfg.mappo.gamma = float(args.gamma)
     cfg.mappo.gae_lambda = float(args.gae_lambda)
     cfg.mappo.clip_epsilon = float(args.clip_epsilon)
-    cfg.mappo.entropy_coef = float(args.entropy_coef)
+    policy_str = str(getattr(args, "policy", "hpa_residual")).lower()
+    if getattr(args, "entropy_coef", None) is not None:
+        cfg.mappo.entropy_coef = float(args.entropy_coef)
+    else:
+        cfg.mappo.entropy_coef = 0.002 if policy_str in ("hpa_residual", "astar_residual") else 0.01
     cfg.mappo.ppo_epochs = int(args.ppo_epochs)
     cfg.mappo.batch_size = int(args.batch_size)
     cfg.mappo.rollout_episodes = int(args.rollout_episodes)
@@ -233,7 +251,11 @@ def create_agent(args: argparse.Namespace, cfg: MasterConfig, obs_dim: int, stat
             voxel_resolution=cfg.planner.voxel_resolution,
             reward_mode=cfg.rewards.reward_mode,
             normalize_values=cfg.mappo.normalize_values,
-            bounded_gaussian=bool(getattr(args, "bounded_gaussian", False)),
+            bounded_gaussian=(
+                bool(args.bounded_gaussian)
+                if getattr(args, "bounded_gaussian", None) is not None
+                else (policy in ("hpa_residual", "astar_residual"))
+            ),
             device=args.device,
         )
     if algo == "ippo":
@@ -393,9 +415,12 @@ def evaluate_held_out(
 def _target_val_modes(args: argparse.Namespace) -> List[str]:
     if args.preset == "empty":
         return ["obstacle_free"]
+    if getattr(args, "stage_override", None) and not args.curriculum:
+        idx = max(0, min(len(CURRICULUM_STAGES) - 1, int(args.stage_override) - 1))
+        return list(CURRICULUM_STAGES[idx]["modes"])
     if args.curriculum:
         # Never validate/select checkpoints on held-out test topologies ("unseen" / "heldout")!
-        return ["default", "single_obstacle", "crossing", "nav_general"]
+        return ["crossing", "opposing", "bottleneck", "swap", "merging", "obstacle_constrained", "dense", "default"]
     return [str(args.scenario_mode)]
 
 
@@ -423,7 +448,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     stage_steps_acc: Dict[int, int] = {s["stage"]: 0 for s in CURRICULUM_STAGES}
     stage_eps_acc: Dict[int, int] = {s["stage"]: 0 for s in CURRICULUM_STAGES}
     stage_episodes = 0
-    best_score: Tuple[float, float, float] = (-1.0, -1e9, -1e9)
+    best_score: Tuple[float, float, float, float] = (-1.0, -1e9, -1.0, -1e9)
     best_clean_sr_streak = 0
     total_env_steps = 0
     start_ep = 0
@@ -456,8 +481,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             for k, v in ts["stage_eps_acc"].items():
                 if int(k) in stage_eps_acc:
                     stage_eps_acc[int(k)] = int(v)
-        if isinstance(ts.get("best_score"), (list, tuple)) and len(ts["best_score"]) == 3:
-            best_score = (float(ts["best_score"][0]), float(ts["best_score"][1]), float(ts["best_score"][2]))
+        if isinstance(ts.get("best_score"), (list, tuple)):
+            bs = [float(x) for x in ts["best_score"]]
+            if len(bs) == 4:
+                best_score = (bs[0], bs[1], bs[2], bs[3])
+            elif len(bs) == 3:
+                best_score = (bs[0], bs[1], -1.0, bs[2])
         best_clean_sr_streak = int(ts.get("best_clean_sr_streak", 0))
         last_val_ep = int(ts.get("last_val_ep", start_ep))
         if isinstance(ts.get("last_val_metrics"), dict):
@@ -469,7 +498,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             f"(ep={start_ep}, steps={total_env_steps}, stage={curr_stage_idx + 1})"
         )
 
-    run_tag = args.run_name or f"{algo}_{policy}_{args.preset}_s{args.seed}"
+    uav_suffix = f"_n{val_env.num_uavs}" if int(val_env.num_uavs) != 4 else ""
+    run_tag = args.run_name or f"{algo}_{policy}_{args.preset}{uav_suffix}_s{args.seed}"
     ckpt_dir = os.path.join(args.output_dir, "checkpoints", run_tag)
     log_dir = os.path.join(args.output_dir, "logs")
     os.makedirs(ckpt_dir, exist_ok=True)
@@ -549,7 +579,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             )
         last_val_metrics = val_res
         last_val_ep = ep_marker
-        score = (val_res["clean_success"], -val_res["collision_rate"], val_res["mean_reward"])
+        score = (val_res["clean_success"], -val_res["collision_rate"], val_res["arrival_rate"], val_res["mean_reward"])
         if score > best_score:
             best_score = score
             agent.save_checkpoint(
@@ -578,7 +608,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         return stage_idx_next, stop_early
 
     max_eps = int(args.episodes)
-    max_steps_budget = int(args.total_env_steps) if args.total_env_steps is not None else None
+    max_steps_budget = (
+        int(args.total_env_steps)
+        if (args.total_env_steps is not None and int(args.total_env_steps) > 0)
+        else None
+    )
     early_stopped = False
 
     append_csv = bool(args.resume_from and start_ep > 0 and os.path.exists(csv_path) and os.path.getsize(csv_path) > 0)
@@ -609,10 +643,14 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     curr_ratio = 1.0
                     stage_num = 6
 
+                ep_t0 = time.perf_counter()
+                ep_env_s = ep_inf_s = ep_upd_s = ep_val_s = ep_io_s = 0.0
                 train_seed = int(args.seed) + ep * 13
+                t_e0 = time.perf_counter()
                 obs, state = env.reset(seed=train_seed, scenario_mode=mode, curriculum_ratio=curr_ratio)
                 if apf_nav is not None:
                     apf_nav.update_obstacles(env.active_obstacles)
+                ep_env_s += time.perf_counter() - t_e0
 
                 ep_reward = 0.0
                 ep_steps = 0
@@ -635,6 +673,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 last_info: Dict[str, Any] = {}
 
                 for _ in range(env.episode_length):
+                    _sync_cuda_dev(agent.device)
+                    t_i0 = time.perf_counter()
                     if algo == "cppo":
                         act_dict, act_arr, lp_val = agent.select_actions(state, deterministic=False)
                         val_est = agent.get_value(state)
@@ -646,9 +686,13 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     else:
                         act_dict, lp_dict = agent.select_actions(obs, deterministic=False)
                         val_est = agent.get_value(state)
+                    _sync_cuda_dev(agent.device)
+                    ep_inf_s += time.perf_counter() - t_i0
 
+                    t_e0 = time.perf_counter()
                     env_actions = _compose_residual_apf_actions(env, act_dict, apf_nav, cfg.perception.residual_weight) if policy == "residual" else act_dict
                     next_obs, next_state, reward, done, info = env.step(env_actions)
+                    ep_env_s += time.perf_counter() - t_e0
                     ep_reward += reward
                     ep_steps += 1
                     total_env_steps += 1
@@ -682,7 +726,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                             terminated=info["terminated"], was_arrived_dict=info.get("was_arrived"),
                         )
                         if total_env_steps % 4 == 0:
+                            _sync_cuda_dev(agent.device)
+                            t_u0 = time.perf_counter()
                             last_diag = agent.update()
+                            _sync_cuda_dev(agent.device)
+                            ep_upd_s += time.perf_counter() - t_u0
 
                     obs, state, last_info = next_obs, next_state, info
                     if done or (max_steps_budget is not None and total_env_steps >= max_steps_budget):
@@ -691,6 +739,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 is_term = bool(last_info.get("terminated", False))
                 budget_end = max_steps_budget is not None and total_env_steps >= max_steps_budget
                 do_upd = (ep % cfg.mappo.rollout_episodes == 0) or (ep == max_eps) or budget_end
+                _sync_cuda_dev(agent.device)
+                t_u0 = time.perf_counter()
                 if algo == "mappo":
                     agent.buffer.finish_episode(last_value=0.0 if is_term else agent.get_value(state), terminated=is_term)
                     if do_upd:
@@ -708,6 +758,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         last_diag = agent.update(kl_stop_threshold=args.kl_stop_threshold)
                 elif algo == "maddpg":
                     agent.noise_std = max(0.05, agent.noise_std * 0.995)
+                _sync_cuda_dev(agent.device)
+                ep_upd_s += time.perf_counter() - t_u0
 
                 completed_episodes = ep
                 stage_episodes += 1
@@ -715,14 +767,21 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
                 run_val = (ep == start_ep + 1) or (ep == max_eps) or budget_end or (args.val_interval > 0 and ep % args.val_interval == 0)
                 if run_val:
+                    t_v0 = time.perf_counter()
                     curr_stage_idx, early_stopped = _run_validation(ep, stage_info, stage_episodes)
+                    ep_val_s += time.perf_counter() - t_v0
 
                 if ep % args.checkpoint_interval == 0 or ep == max_eps or budget_end or early_stopped:
+                    t_io0 = time.perf_counter()
                     ckpt_extra = {"episode": ep, "total_env_steps": total_env_steps, "train_state": _build_train_state(ep)}
                     agent.save_checkpoint(os.path.join(ckpt_dir, f"ep_{ep}.pt"), extra_metadata=ckpt_extra)
                     agent.save_checkpoint(os.path.join(ckpt_dir, "latest_model.pt"), extra_metadata=ckpt_extra)
+                    ep_io_s += time.perf_counter() - t_io0
 
                 arr_steps = [s for s in env.first_arrival_steps.values() if s is not None]
+                ep_wall_now = time.perf_counter()
+                ep_dur_s = ep_wall_now - ep_t0
+                wall_clock_sec = ep_wall_now - t_start
                 row = {
                     "episode": ep,
                     "total_env_steps": total_env_steps,
@@ -770,8 +829,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     "val_constraint_violation_rate": round(last_val_metrics["constraint_rate"], 4),
                     "val_mean_reward": round(last_val_metrics["mean_reward"], 4),
                     **{f"rew_{k}": round(v, 4) for k, v in rew_comp_acc.items()},
+                    "wall_clock_sec": round(wall_clock_sec, 4),
+                    "episode_duration_s": round(ep_dur_s, 4),
+                    "env_time_s": round(ep_env_s, 4),
+                    "inference_time_s": round(ep_inf_s, 4),
+                    "update_time_s": round(ep_upd_s, 4),
+                    "val_time_s": round(ep_val_s, 4),
+                    "io_time_s": round(ep_io_s, 4),
+                    "env_steps_per_sec": round(float(total_env_steps) / max(1e-6, wall_clock_sec), 2),
                 }
+                t_w0 = time.perf_counter()
                 writer.writerow(row)
+                ep_io_s += time.perf_counter() - t_w0
                 if ep == 1 or ep % max(1, min(25, max_eps)) == 0 or ep == max_eps or budget_end or early_stopped:
                     print(
                         f"[Ep {ep:5d}] S{stage_num}({mode:12s}) Steps={total_env_steps} | R={ep_reward:7.2f} | "
@@ -810,6 +879,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     if max_steps_budget is None and completed_episodes >= max_eps:
                         break
 
+                    roll_t0 = time.perf_counter()
+                    roll_env_s = roll_inf_s = roll_upd_s = 0.0
                     pending_summaries: List[Dict[str, Any]] = []
                     steps_in_rollout = rollout_steps
                     if max_steps_budget is not None:
@@ -817,6 +888,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         steps_in_rollout = min(rollout_steps, max(1, (rem_steps + num_envs - 1) // num_envs))
 
                     for _ in range(steps_in_rollout):
+                        _sync_cuda_dev(agent.device)
+                        t_i0 = time.perf_counter()
                         if algo == "ippo":
                             acts_b, lp_b = agent.select_actions_batch(obs_b, deterministic=False)
                             vals_b = agent.get_values_batch(obs_b)
@@ -828,8 +901,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         else:
                             acts_b, lp_b = agent.select_actions_batch(obs_b, deterministic=False)
                             vals_b = agent.get_values_batch(state_b)
+                        _sync_cuda_dev(agent.device)
+                        roll_inf_s += time.perf_counter() - t_i0
 
+                        t_e0 = time.perf_counter()
                         nobs_b, nstate_b, rews_b, dones_b, terms_b, indiv_b, mask_b, trunc_boots, ep_summs = vec_env.step(acts_b)
+                        roll_env_s += time.perf_counter() - t_e0
 
                         if algo == "ippo":
                             next_vals_b = np.zeros((num_envs, val_env.num_uavs), dtype=np.float32)
@@ -850,7 +927,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         elif algo == "maddpg":
                             agent.buffer.add_batch(obs_b, state_b, acts_b, rews_b, nobs_b, nstate_b, dones_b, terms_b, active_mask_arr=mask_b)
                             if (total_env_steps + num_envs) % 4 == 0:
+                                _sync_cuda_dev(agent.device)
+                                t_u0 = time.perf_counter()
                                 last_diag = agent.update()
+                                _sync_cuda_dev(agent.device)
+                                roll_upd_s += time.perf_counter() - t_u0
                         else:
                             next_vals_b = np.zeros((num_envs,), dtype=np.float32)
                             if trunc_boots:
@@ -873,6 +954,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                             break
 
                     # Compute exact GAE over (T, E) rollout batch & update PPO policies
+                    _sync_cuda_dev(agent.device)
+                    t_u0 = time.perf_counter()
                     if algo == "ippo":
                         last_vb = agent.get_values_batch(obs_b)
                         agent.buffer.compute_returns_and_advantages(last_values=last_vb, gamma=cfg.mappo.gamma, gae_lambda=cfg.mappo.gae_lambda)
@@ -883,13 +966,23 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         last_diag = agent.update(kl_stop_threshold=args.kl_stop_threshold)
                     elif algo == "maddpg":
                         agent.noise_std = max(0.05, agent.noise_std * 0.995)
+                    _sync_cuda_dev(agent.device)
+                    roll_upd_s += time.perf_counter() - t_u0
 
                     # Log completed episodes & trigger validation / curriculum / checkpointing
+                    n_pending = max(1, len(pending_summaries))
+                    share_env_s = roll_env_s / n_pending
+                    share_inf_s = roll_inf_s / n_pending
+                    share_upd_s = roll_upd_s / n_pending
                     for summ in pending_summaries:
                         completed_episodes += 1
                         ep_idx = completed_episodes
+                        ep_val_s = 0.0
+                        ep_io_s = 0.0
                         if args.val_interval > 0 and (ep_idx == start_ep + 1 or (ep_idx - last_val_marker) >= args.val_interval or (max_steps_budget is None and ep_idx >= max_eps)):
+                            t_v0 = time.perf_counter()
                             new_stage_idx, early_stopped = _run_validation(ep_idx, CURRICULUM_STAGES[curr_stage_idx], stage_episodes)
+                            ep_val_s += time.perf_counter() - t_v0
                             last_val_marker = ep_idx
                             if new_stage_idx != curr_stage_idx:
                                 curr_stage_idx = new_stage_idx
@@ -951,8 +1044,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                             "val_constraint_violation_rate": round(last_val_metrics["constraint_rate"], 4),
                             "val_mean_reward": round(last_val_metrics["mean_reward"], 4),
                             **{k: v for k, v in summ.items() if k.startswith("rew_")},
+                            "wall_clock_sec": round(time.perf_counter() - t_start, 4),
+                            "episode_duration_s": round(share_env_s + share_inf_s + share_upd_s + ep_val_s, 4),
+                            "env_time_s": round(share_env_s, 4),
+                            "inference_time_s": round(share_inf_s, 4),
+                            "update_time_s": round(share_upd_s, 4),
+                            "val_time_s": round(ep_val_s, 4),
+                            "io_time_s": round(ep_io_s, 4),
+                            "env_steps_per_sec": round(float(total_env_steps) / max(1e-6, time.perf_counter() - t_start), 2),
                         }
+                        t_w0 = time.perf_counter()
                         writer.writerow(row)
+                        ep_io_s += time.perf_counter() - t_w0
                         if ep_idx == 1 or ep_idx % max(1, min(25, max_eps)) == 0:
                             print(
                                 f"[Ep {ep_idx:5d} | E={num_envs}] S{summ['stage']}({summ['scenario_mode']:12s}) "
@@ -992,6 +1095,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "args": vars(args),
         "config": asdict(cfg),
         "run_tag": run_tag,
+        "budget_mode": "env_steps" if max_steps_budget is not None else "completed_episodes",
+        "target_episodes": max_eps,
+        "max_steps_budget": max_steps_budget,
         "completed_episodes": completed_episodes,
         "total_env_steps": total_env_steps,
         "total_agent_samples": total_env_steps * val_env.num_uavs,
@@ -1052,20 +1158,20 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--gamma", type=float, default=0.99)
     p.add_argument("--gae_lambda", type=float, default=0.95)
     p.add_argument("--clip_epsilon", type=float, default=0.2)
-    p.add_argument("--entropy_coef", type=float, default=0.01)
+    p.add_argument("--entropy_coef", type=float, default=None, help="Defaults to 0.002 for residual policies, 0.01 for pure policies")
     p.add_argument("--ppo_epochs", type=int, default=4)
-    p.add_argument("--kl_stop_threshold", type=float, default=None)
+    p.add_argument("--kl_stop_threshold", type=float, default=0.025)
     p.add_argument("--planner", choices=["hpa", "astar"], default="hpa")
     p.add_argument("--region_size", type=float, default=25.0)
     p.add_argument("--voxel_res", type=float, default=5.0)
     p.add_argument("--sensing_radius", type=float, default=25.0)
     p.add_argument("--residual_weight", type=float, default=1.0)
     p.add_argument("--residual_max_ratio", type=float, default=0.35)
-    p.add_argument("--reward_profile", choices=["minimal", "shaped"], default="minimal")
+    p.add_argument("--reward_profile", choices=["minimal", "shaped"], default="shaped")
     p.add_argument("--reward_mode", choices=["route_independent", "corridor_ablation"], default="route_independent")
     p.add_argument("--reward_sharing", choices=["matched_team", "individual"], default="matched_team")
-    p.add_argument("--normalize_values", action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument("--bounded_gaussian", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--normalize_values", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--bounded_gaussian", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--curriculum", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--curriculum_schedule", choices=["adaptive", "matched_fixed"], default="adaptive")
     p.add_argument("--stage_override", type=int, default=None, choices=[1, 2, 3, 4, 5, 6])
@@ -1074,7 +1180,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--allow_single_uav_diagnostic", action="store_true")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--val_interval", type=int, default=50)
-    p.add_argument("--val_episodes", type=int, default=4)
+    p.add_argument("--val_episodes", type=int, default=8)
     p.add_argument("--early_stop", action="store_true")
     p.add_argument("--patience", type=int, default=4)
     p.add_argument("--target_success_rate", type=float, default=0.95)

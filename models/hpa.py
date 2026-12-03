@@ -290,7 +290,8 @@ class _StaticHPAGraph:
 
         combined_obs = tuple(dict.fromkeys(self.region_obstacles[reg_a] + self.region_obstacles[reg_b]))
 
-        # Collect traversable boundary cell pairs (u, v)
+        # Collect traversable boundary cell pairs (u, v) using tuple coordinates to avoid NumPy heap churn
+        xs, ys, zs = self.xs, self.ys, self.zs
         traversable: set = set()
         for u in u_range:
             for v in v_range:
@@ -299,8 +300,8 @@ class _StaticHPAGraph:
                 if not (self.valid_grid[va] and self.valid_grid[vb]):
                     continue
                 if combined_obs:
-                    pa = self.coord_of(*va)
-                    pb = self.coord_of(*vb)
+                    pa = (xs[va[0]], ys[va[1]], zs[va[2]])
+                    pb = (xs[vb[0]], ys[vb[1]], zs[vb[2]])
                     if not self._is_segment_valid_local(pa, pb, combined_obs):
                         continue
                 traversable.add((u, v))
@@ -394,10 +395,15 @@ class _StaticHPAGraph:
                     step_dist = math.sqrt((dx * self.grid_res) ** 2 + (dy * self.grid_res) ** 2 + (dz * self.grid_res) ** 2)
                     dirs.append((dx, dy, dz, step_dist))
 
+        xs, ys, zs = self.xs, self.ys, self.zs
+        valid_grid = self.valid_grid
+        portal_xyz = self.portal_xyz
+
         for i_src in range(len(pids)):
             src_pid = pids[i_src]
             src_vox = self.portal_voxels[src_pid]
             src_coord = self.portal_coords[src_pid]
+            src_xyz = portal_xyz[src_pid]
 
             targets_remaining = set(pids[i_src + 1 :])
             if not targets_remaining:
@@ -407,7 +413,7 @@ class _StaticHPAGraph:
             still_needed = set()
             for dst_pid in targets_remaining:
                 dst_coord = self.portal_coords[dst_pid]
-                if self._is_segment_valid_local(src_coord, dst_coord, local_obs):
+                if self._is_segment_valid_local(src_xyz, portal_xyz[dst_pid], local_obs):
                     d_direct = float(np.linalg.norm(dst_coord - src_coord))
                     self.adj[src_pid].append((dst_pid, d_direct))
                     self.adj[dst_pid].append((src_pid, d_direct))
@@ -436,17 +442,17 @@ class _StaticHPAGraph:
                 if len(found_pids) == len(still_needed):
                     break
 
-                cur_coord = self.coord_of(*cur)
                 cx, cy, cz = cur
+                cur_xyz = (xs[cx], ys[cy], zs[cz])
                 for dx, dy, dz, step_d in dirs:
                     nx, ny, nz = cx + dx, cy + dy, cz + dz
                     if not (ix0 <= nx < ix1 and iy0 <= ny < iy1 and iz0 <= nz < iz1):
                         continue
                     nv = (nx, ny, nz)
-                    if not self.valid_grid[nv]:
+                    if not valid_grid[nv]:
                         continue
-                    nb_coord = self.coord_of(nx, ny, nz)
-                    if not self._is_segment_valid_local(cur_coord, nb_coord, local_obs):
+                    nb_xyz = (xs[nx], ys[ny], zs[nz])
+                    if not self._is_segment_valid_local(cur_xyz, nb_xyz, local_obs):
                         continue
                     ng = g + step_d
                     if ng < dist_map.get(nv, float("inf")):
@@ -492,13 +498,16 @@ class HierarchicalAStar(AStar3DPlanner):
         max_abstract_expansions: int = 20000,
         max_fine_expansions: int = 50000,
         enable_disk_cache: bool = True,
+        use_static_cache: bool = True,
     ):
+        self.use_static_cache = bool(use_static_cache)
         super().__init__(
             obstacles=list(obstacles),
             bounds=bounds,
             grid_res=grid_res,
             d_safe=d_safe,
             obstacle_margin=obstacle_margin,
+            use_grid_cache=self.use_static_cache,
         )
         self.region_size = float(region_size)
         self.max_abstract_expansions = int(max_abstract_expansions)
@@ -539,6 +548,16 @@ class HierarchicalAStar(AStar3DPlanner):
         return os.path.join(self._DISK_CACHE_DIR, f"hpa_{digest}.pkl")
 
     def _get_or_build_static_graph(self) -> Tuple[_StaticHPAGraph, str]:
+        if not self.use_static_cache:
+            graph = _StaticHPAGraph(
+                bounds=self.bounds,
+                obstacles=self.norm_obstacles,
+                grid_res=self.grid_res,
+                region_size=self.region_size,
+                eff_margin=self.eff_margin,
+            )
+            return graph, "miss"
+
         key = self._cache_key()
         cached = self._STATIC_GRAPH_CACHE.get(key)
         if cached is not None:
@@ -609,6 +628,7 @@ class HierarchicalAStar(AStar3DPlanner):
             grid_res=self.grid_res,
             d_safe=self.d_safe,
             obstacle_margin=self.obstacle_margin,
+            use_grid_cache=self.use_static_cache,
         )
         path, _, explored = sub_planner.plan_path_with_details(
             start_pt, target_pt, max_expansions=min(self.max_fine_expansions, 8000)
@@ -668,7 +688,17 @@ class HierarchicalAStar(AStar3DPlanner):
                         nr = (reg[0] + dx, reg[1] + dy, reg[2] + dz)
                         near_pids.extend(g.region_portals.get(nr, []))
             near_pids = list(dict.fromkeys(near_pids))
-            connections = attempt(near_pids, padded_bounds)
+            px, py, pz = float(pt[0]), float(pt[1]), float(pt[2])
+            near_pids.sort(
+                key=lambda pid: (
+                    (g.portal_xyz[pid][0] - px) ** 2
+                    + (g.portal_xyz[pid][1] - py) ** 2
+                    + (g.portal_xyz[pid][2] - pz) ** 2
+                )
+            )
+            connections = attempt(near_pids[:12], padded_bounds)
+            if not connections and len(near_pids) > 12:
+                connections = attempt(near_pids[12:], padded_bounds)
 
         return connections, fine_exp, explored_acc
 

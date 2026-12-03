@@ -11,6 +11,7 @@ and LP infeasibility counts for full algorithmic transparency.
 """
 
 import math
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
@@ -403,8 +404,10 @@ class AStarORCABaseline(AStarBaseline):
         grid_res: float = 5.0,
         d_safe: float = 5.0,
         obstacle_margin: float = 2.0,
+        defer_initial_plan: bool = False,
     ):
         self.orca: Optional[ORCANavigator] = None
+        self.last_orca_time_ms: float = 0.0
         super().__init__(
             env=env,
             obstacles=obstacles,
@@ -413,10 +416,11 @@ class AStarORCABaseline(AStarBaseline):
             d_safe=d_safe,
             obstacle_margin=obstacle_margin,
             planner_type="astar",
+            defer_initial_plan=defer_initial_plan,
         )
 
-    def reset(self) -> None:
-        super().reset()
+    def reset(self, seed: Optional[int] = None) -> None:
+        super().reset(seed=seed)
         if self.env is not None:
             p_cfg = self.env.cfg.physics
             obs_list = list(getattr(self.env, "active_obstacles", self.env.cfg.airspace.obstacles))
@@ -437,6 +441,7 @@ class AStarORCABaseline(AStarBaseline):
         p_cfg = self.env.cfg.physics
         v_max = max(1e-6, float(p_cfg.v_max))
 
+        t_orca0 = time.perf_counter()
         out: Dict[int, np.ndarray] = {}
         for j in range(self.env.num_uavs):
             if p_cfg.stop_on_arrival and self.env.arrived_flags.get(j, False):
@@ -453,4 +458,5 @@ class AStarORCABaseline(AStarBaseline):
                 peer_arrived=self.env.arrived_flags,
             )
             out[j] = np.clip(v_safe / v_max, -1.0, 1.0).astype(np.float32)
+        self.last_orca_time_ms = (time.perf_counter() - t_orca0) * 1000.0
         return out

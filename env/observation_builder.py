@@ -12,7 +12,7 @@ Implements programmatic observation and global state schemas with:
 from collections import OrderedDict
 from dataclasses import dataclass
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from env.geometry import (
@@ -178,7 +178,7 @@ class PrecomputedPolyline:
 
 
 def compute_coarse_obstacle_grid(
-    obstacles: Sequence[Any],
+    obstacles: Union[Sequence[Any], ObstacleTable],
     bounds: Tuple[float, float, float, float, float, float],
     grid_shape: Tuple[int, int, int] = (4, 4, 2),
     margin: float = 2.0,
@@ -263,7 +263,7 @@ def _tangent_from_closest_obs(
 def compute_obstacle_clearance_tangent(
     pos: np.ndarray,
     goal_pos: np.ndarray,
-    obstacles: Sequence[Any],
+    obstacles: Union[Sequence[Any], ObstacleTable],
     max_influence_dist: float = 25.0,
 ) -> np.ndarray:
     """Computes 2D unit tangent clearance vector around the nearest 3D-relevant obstacle."""
@@ -366,7 +366,7 @@ def build_agent_navigation_observation(
     positions: Dict[int, np.ndarray],
     velocities: Dict[int, np.ndarray],
     goal_pos: np.ndarray,
-    obstacles: Sequence[Any],
+    obstacles: Union[Sequence[Any], ObstacleTable],
     arrived: bool,
     remaining_time_frac: float,
     waypoints: Optional[Sequence[np.ndarray]] = None,
@@ -540,7 +540,7 @@ def build_navigation_global_state(
     positions: Dict[int, np.ndarray],
     velocities: Dict[int, np.ndarray],
     goals: Dict[int, np.ndarray],
-    obstacles: Sequence[Any],
+    obstacles: Union[Sequence[Any], ObstacleTable],
     arrived_map: Dict[int, bool],
     collided_map: Dict[int, bool],
     remaining_time_frac: float,

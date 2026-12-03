@@ -179,7 +179,7 @@ class SAPFBaseline:
         )
         self.planning_times: Dict[int, float] = {}
 
-    def reset(self) -> None:
+    def reset(self, seed: Optional[int] = None) -> None:
         self.planning_times = {}
         if self.env is not None:
             self.bounds = tuple(self.env.bounds)

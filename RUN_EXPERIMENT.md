@@ -39,10 +39,15 @@ python train.py --algo ippo --policy pure --preset empty --num_uavs 4 --episodes
 # Quick Smoke (10 episodes)
 python train.py --algo mappo --policy hpa_residual --episodes 10 --val_interval 5 --val_episodes 4 --seed 42 --device cpu
 
-# Standard Run (1,000 episodes)
-python train.py --algo mappo --policy hpa_residual --episodes 1000 --rollout_episodes 4 --batch_size 128 --seed 42 --device auto
-python train.py --algo mappo --policy pure --episodes 1000 --rollout_episodes 4 --batch_size 128 --seed 42 --device auto
-python train.py --algo ippo --policy pure --episodes 1000 --rollout_episodes 4 --batch_size 128 --seed 42 --device auto
+# Standard Run (1,000 episodes across all 6 RL/hybrid models for N ∈ {4, 8, 12} UAVs)
+for N_UAVS in 4 8 12; do
+  python train.py --algo mappo --policy hpa_residual --num_uavs $N_UAVS --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --device auto
+  python train.py --algo mappo --policy astar_residual --num_uavs $N_UAVS --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --device auto
+  python train.py --algo mappo --policy pure --num_uavs $N_UAVS --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --device auto
+  python train.py --algo ippo --policy pure --num_uavs $N_UAVS --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --device auto
+  python train.py --algo cppo --policy pure --num_uavs $N_UAVS --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --device auto
+  python train.py --algo maddpg --policy pure --num_uavs $N_UAVS --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --device auto
+done
 
 # Extended Multi-Seed Budgets (5,000 / 10,000 / 20,000 episodes — recommended on CUDA GPU)
 python train.py --algo mappo --policy hpa_residual --episodes 5000 --critic_hidden_dim 256 --normalize_values --seed 42 --device auto
@@ -64,11 +69,15 @@ python evaluate.py --methods astar hpa astar_orca --preset benchmark --num_episo
 python evaluate.py --methods hpa hpa_mappo --preset benchmark --residual_weight 0.0 --ckpt_hpa_mappo <PATH_TO_BEST_MODEL_PT> --output_dir results/nav_only_ablation0
 python evaluate.py --methods hpa hpa_mappo --preset benchmark --residual_weight 1.0 --ckpt_hpa_mappo <PATH_TO_BEST_MODEL_PT> --output_dir results/nav_only_ablation1
 
-# Full 6-Method Fair Comparison
-python evaluate.py --preset benchmark --num_episodes 20 \
-  --ckpt_ippo <IPPO_BEST_PT> \
-  --ckpt_mappo_pure <MAPPO_PURE_BEST_PT> \
-  --ckpt_hpa_mappo <HPA_MAPPO_BEST_PT> \
+# Full 11-Method Publication Comparison (per fleet size N ∈ {4, 8, 12}, strict cache isolation)
+python evaluate.py --preset benchmark --num_uavs 4 --num_episodes 20 --publication_strict --cache_mode isolated_amortized \
+  --methods astar hpa astar_orca rrt_star sapf mappo_pure ippo maddpg cppo astar_mappo hpa_mappo \
+  --ckpt_ippo results/nav_only/checkpoints/ippo_pure_benchmark_s42/best_model.pt \
+  --ckpt_cppo results/nav_only/checkpoints/cppo_pure_benchmark_s42/best_model.pt \
+  --ckpt_maddpg results/nav_only/checkpoints/maddpg_pure_benchmark_s42/best_model.pt \
+  --ckpt_mappo_pure results/nav_only/checkpoints/mappo_pure_benchmark_s42/best_model.pt \
+  --ckpt_astar_mappo results/nav_only/checkpoints/mappo_astar_residual_benchmark_s42/best_model.pt \
+  --ckpt_hpa_mappo results/nav_only/checkpoints/mappo_hpa_residual_benchmark_s42/best_model.pt \
   --output_dir results/nav_only
 ```
 

@@ -63,7 +63,7 @@ def test_classical_baselines_step_and_speed_bounds():
             env = MultiUAVEnv(cfg=cfg, has_path_context=False)
             obs, _ = env.reset(seed=42)
             ctrl = cls(env)
-            ctrl.reset() if cls is not RRTStarBaseline else ctrl.reset(seed=42)
+            ctrl.reset(seed=42)
             actions = ctrl.select_actions(obs)
             _, _, _, _, info = env.step(actions)
         for j in range(env.num_uavs):

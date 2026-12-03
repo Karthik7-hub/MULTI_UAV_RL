@@ -68,14 +68,23 @@ pytest -v
 python train.py --algo mappo --policy pure --preset empty --num_uavs 1 --allow_single_uav_diagnostic --episodes 100 --no-curriculum --scenario_mode obstacle_free --reward_profile minimal --seed 42 --output_dir results/nav_only
 python train.py --algo mappo --policy pure --preset empty --num_uavs 4 --episodes 120 --no-curriculum --scenario_mode obstacle_free --reward_profile minimal --seed 42 --output_dir results/nav_only
 
-# 4. Full curriculum training on 4 UAVs (budget example: 1000 episodes; supports 100..20000)
-python train.py --algo mappo --policy hpa_residual --episodes 1000 --rollout_episodes 4 --batch_size 128 --reward_profile minimal --seed 42 --output_dir results/nav_only --device auto
-python train.py --algo mappo --policy pure --episodes 1000 --rollout_episodes 4 --batch_size 128 --reward_profile minimal --seed 42 --output_dir results/nav_only --device auto
-python train.py --algo ippo --policy pure --episodes 1000 --rollout_episodes 4 --batch_size 128 --reward_profile minimal --seed 42 --output_dir results/nav_only --device auto
+# 4. Full curriculum training across ALL 6 RL models & fleet sizes N ∈ {4, 8, 12} (default: 1000 episodes x 3 seeds)
+#    Linux / macOS one-shot script:
+sh run_experiments.sh
+#    Windows PowerShell one-shot script:
+.\run_experiments.ps1
 
-# 5. Fair Multi-Seed Evaluation (missing RL checkpoints rejected strictly by default)
-python evaluate.py --methods astar hpa astar_orca --preset benchmark --num_episodes 20 --output_dir results/nav_only
-python evaluate.py --preset benchmark --num_episodes 20 --ckpt_ippo results/nav_only/checkpoints/ippo_pure_benchmark_s42/best_model.pt --ckpt_mappo_pure results/nav_only/checkpoints/mappo_pure_benchmark_s42/best_model.pt --ckpt_hpa_mappo results/nav_only/checkpoints/mappo_hpa_residual_benchmark_s42/best_model.pt --output_dir results/nav_only
+#    Manual single-seed / single-fleet examples (pass --num_uavs 4, 8, or 12; N=8/12 auto-suffix _n8/_n12):
+python train.py --algo mappo --policy hpa_residual --num_uavs 4 --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --output_dir results/nav_only --device auto
+python train.py --algo mappo --policy astar_residual --num_uavs 4 --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --output_dir results/nav_only --device auto
+python train.py --algo mappo --policy pure --num_uavs 4 --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --output_dir results/nav_only --device auto
+python train.py --algo ippo --policy pure --num_uavs 4 --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --output_dir results/nav_only --device auto
+python train.py --algo cppo --policy pure --num_uavs 4 --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --output_dir results/nav_only --device auto
+python train.py --algo maddpg --policy pure --num_uavs 4 --episodes 1000 --num_envs 4 --vec_backend subproc --rollout_steps 160 --seed 42 --output_dir results/nav_only --device auto
+
+# 5. Fair Publication Evaluation (strict cache isolation, strict feasibility, strict kinematic success, missing checkpoints rejected)
+python evaluate.py --methods astar hpa astar_orca --preset benchmark --num_episodes 20 --cache_mode isolated_amortized --output_dir results/nav_only
+python evaluate.py --preset benchmark --num_episodes 20 --publication_strict --cache_mode isolated_amortized --ckpt_ippo results/nav_only/checkpoints/ippo_pure_benchmark_s42/best_model.pt --ckpt_mappo_pure results/nav_only/checkpoints/mappo_pure_benchmark_s42/best_model.pt --ckpt_hpa_mappo results/nav_only/checkpoints/mappo_hpa_residual_benchmark_s42/best_model.pt --output_dir results/nav_only
 
 # 6. Multi-Scenario Classical + HPA* Comparison & Fresh CSV Plots
 python run_navigation_experiments.py --presets benchmark metropolis chokepoint canyon maze spheres --num_episodes 5 --output_dir results/nav_only
